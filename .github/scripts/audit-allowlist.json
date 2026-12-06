@@ -1,10 +1,10 @@
 {
   "$comment": [
     "Advisories the TS SDK's dev toolchain knowingly ships with, read by audit-gate.mjs",
-    "from the scheduled audit (.github/workflows/audit.yml). Empty is the goal state. As of",
-    "2026-11-02 the single entry below is devDependency-only (eslint/typescript-eslint chain)",
-    "and has no fixed release reachable without a major the dependents do not accept.",
-    "Nothing here ships in the published package.",
+    "from the scheduled audit (.github/workflows/audit.yml). Empty is the goal state, and the",
+    "list has been empty since 2026-12-06: eslint 10.16, @eslint/config-array 0.23.7 and",
+    "@typescript-eslint/typescript-estree 8.74 accept minimatch 11, which fixed the one",
+    "earlier entry (GHSA-g3hv-75wg-m249).",
     "",
     "Add an entry ONLY when the fix is genuinely unreachable. Prefer, in order: drop the",
     "dependency, bump it, or add a scoped `overrides` entry in package.json. Scope every entry",
@@ -14,15 +14,5 @@
     "not fixable and why the residual risk is acceptable), revisitBy (YYYY-MM-DD; the gate",
     "FAILS once this date passes, forcing a re-look)."
   ],
-  "entries": [
-    {
-      "advisory": "GHSA-g3hv-75wg-m249",
-      "package": "minimatch",
-      "paths": [
-        "node_modules/minimatch"
-      ],
-      "reason": "Dev-only. eslint, @eslint/config-array and @typescript-eslint/typescript-estree pin minimatch 10.2.6; the fix is 11.0.1 (ESM-only) with no 10.x backport and npm reports no fix available. Globs are fixed repository lint patterns, not attacker input.",
-      "revisitBy": "2027-01-31"
-    }
-  ]
+  "entries": []
 }

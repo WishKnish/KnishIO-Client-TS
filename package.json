@@ -86,7 +86,8 @@
   },
   "resolutions": {
     "wonka": "6.3.6",
-    "esbuild": "^0.28.1"
+    "esbuild": "^0.28.1",
+    "tar": "^8.0.2"
   },
   "overrides": {
     "esbuild": "^0.28.1"
