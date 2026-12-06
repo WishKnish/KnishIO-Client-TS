@@ -477,7 +477,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@noble/post-quantum@npm:^0.7.0":
+"@noble/post-quantum@npm:^0.7.1":
   version: 0.7.1
   resolution: "@noble/post-quantum@npm:0.7.1"
   dependencies:
@@ -1246,7 +1246,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@wishknish/knishio-client-ts@workspace:."
   dependencies:
-    "@noble/post-quantum": "npm:^0.7.0"
+    "@noble/post-quantum": "npm:^0.7.1"
     "@thumbmarkjs/thumbmarkjs": "npm:^1.11.0"
     "@types/node": "npm:^26.6.4"
     "@typescript-eslint/eslint-plugin": "npm:^8.71.1"

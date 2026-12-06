@@ -2,7 +2,8 @@
  * Optional kcore backend (KnishIO-Crypto-Core through `@wishknish/knishio-kcore`).
  *
  * When the package is installed next to the SDK, the WOTS+ hot paths (wallet address, signature
- * and verification chains) and ML-KEM keygen / encapsulation / decapsulation run in kcore. Every
+ * and verification chains), ML-KEM keygen / encapsulation / decapsulation and ML-DSA-87 (kcore
+ * 0.3.0 or later) run in kcore. Every
  * function returns `null` when kcore is off, failed to load, or the input is not one kcore takes;
  * the caller then runs its own implementation, so results never depend on whether kcore is present.
  *
@@ -32,6 +33,9 @@ interface KcoreLib {
   mlkemKeypair(set: KemSet, seed: Uint8Array): { publicKey: Uint8Array; secretKey: Uint8Array }
   mlkemEncaps(set: KemSet, publicKey: Uint8Array, coins: Uint8Array): { cipherText: Uint8Array; sharedSecret: Uint8Array }
   mlkemDecaps(set: KemSet, cipherText: Uint8Array, secretKey: Uint8Array): Uint8Array
+  mldsa87Keypair?(seed: Uint8Array): { publicKey: Uint8Array; secretKey: Uint8Array }
+  mldsa87Sign?(secretKey: Uint8Array, message: Uint8Array, rnd: Uint8Array, context?: Uint8Array): Uint8Array
+  mldsa87Verify?(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array, context?: Uint8Array): boolean
 }
 
 type Host = {
@@ -50,6 +54,8 @@ const KEM_SIZES: Record<KemSet, { pk: number; sk: number; ct: number }> = {
   1024: { pk: 1568, sk: 3168, ct: 1568 },
   768: { pk: 1184, sk: 2400, ct: 1088 }
 }
+const MLDSA87_SIZES = { seed: 32, pk: 2592, sk: 4896, sig: 4627, rnd: 32 } as const
+const MLDSA87_CONTEXT_MAX_BYTES = 255
 
 let state: 'off' | 'ok' | 'failed' | null = null
 let mode: 'auto' | 'off' | 'require' = 'auto'
@@ -205,6 +211,84 @@ export function mlkemDecaps(set: number, cipherText: Uint8Array, secretKey: Uint
   }
   try {
     return k.mlkemDecaps(set, cipherText, secretKey)
+  } catch {
+    return null
+  }
+}
+
+type MlDsaLib = Required<Pick<KcoreLib, 'mldsa87Keypair' | 'mldsa87Sign' | 'mldsa87Verify'>>
+
+/** The loaded package when it has ML-DSA-87 (kcore 0.3.0 or later), or null. */
+function ensureMlDsa(): MlDsaLib | null {
+  const k = ensure()
+  return k !== null && typeof k.mldsa87Keypair === 'function' ? (k as MlDsaLib) : null
+}
+
+/** Deterministic ML-DSA-87 keypair from a 32-byte seed; null when kcore lacks ML-DSA. */
+export function mldsa87Keypair(seed: Uint8Array): { publicKey: Uint8Array; secretKey: Uint8Array } | null {
+  const k = ensureMlDsa()
+  if (k === null || !isBytes(seed, MLDSA87_SIZES.seed)) {
+    return null
+  }
+  try {
+    return k.mldsa87Keypair(seed)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Pure ML-DSA-87 signature. `rnd` null draws 32 fresh random bytes (hedged signing, the SDK
+ * default) and wipes them afterwards; 32 zero bytes give the FIPS 204 deterministic variant.
+ * `context` null means the empty context. Null when kcore cannot answer (unavailable, no ML-DSA,
+ * wrong lengths, context over 255 bytes).
+ */
+export function mldsa87Sign(
+  secretKey: Uint8Array,
+  message: Uint8Array,
+  rnd: Uint8Array | null = null,
+  context: Uint8Array | null = null
+): Uint8Array | null {
+  const k = ensureMlDsa()
+  const ctx = context ?? new Uint8Array(0)
+  if (k === null || !isBytes(secretKey, MLDSA87_SIZES.sk) || !(message instanceof Uint8Array) ||
+    !(ctx instanceof Uint8Array) || ctx.length > MLDSA87_CONTEXT_MAX_BYTES) {
+    return null
+  }
+  if (rnd !== null && !isBytes(rnd, MLDSA87_SIZES.rnd)) {
+    return null
+  }
+  const fresh = rnd === null
+  const coins = rnd ?? globalThis.crypto.getRandomValues(new Uint8Array(MLDSA87_SIZES.rnd))
+  try {
+    return k.mldsa87Sign(secretKey, message, coins, ctx)
+  } catch {
+    return null
+  } finally {
+    if (fresh) {
+      coins.fill(0)
+    }
+  }
+}
+
+/**
+ * ML-DSA-87 verification under `context` (null = empty); null when kcore cannot answer
+ * (unavailable, no ML-DSA, wrong lengths, context over 255 bytes).
+ */
+export function mldsa87Verify(
+  publicKey: Uint8Array,
+  message: Uint8Array,
+  signature: Uint8Array,
+  context: Uint8Array | null = null
+): boolean | null {
+  const k = ensureMlDsa()
+  const ctx = context ?? new Uint8Array(0)
+  if (k === null || !isBytes(publicKey, MLDSA87_SIZES.pk) || !(message instanceof Uint8Array) ||
+    !isBytes(signature, MLDSA87_SIZES.sig) || !(ctx instanceof Uint8Array) || ctx.length > MLDSA87_CONTEXT_MAX_BYTES) {
+    return null
+  }
+  try {
+    return k.mldsa87Verify(publicKey, message, signature, ctx)
   } catch {
     return null
   }

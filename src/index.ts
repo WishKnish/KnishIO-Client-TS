@@ -354,6 +354,9 @@ export {
 // Optional kcore backend (@wishknish/knishio-kcore): status and the KNISHIO_KCORE=require error
 export * as kcore from './libraries/kcore'
 export { KcoreUnavailable } from './libraries/kcore'
+// ML-DSA-87 (FIPS 204) primitives: publicKeyFromSeed, sign, signDeterministic, verify, each with an
+// optional context (kcore when available, else noble)
+export * as mldsa from './libraries/mldsa'
 
 export type {
   SecretStorageMetadata,

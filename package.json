@@ -58,7 +58,7 @@
     "fips-203"
   ],
   "dependencies": {
-    "@noble/post-quantum": "^0.7.0",
+    "@noble/post-quantum": "^0.7.1",
     "@thumbmarkjs/thumbmarkjs": "^1.11.0",
     "@urql/core": "^6.0.3",
     "graphql": "^16.14.2",

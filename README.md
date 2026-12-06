@@ -516,6 +516,14 @@ Both are read once, on first use. `kcore.available()` and `kcore.backend()` (`'n
 
 SDK calls, kcore included, run synchronously on the calling thread; kcore starts no threads of its own. For multi-core throughput, spread independent work (signing or verifying many molecules) across `worker_threads` or several processes. Each isolate loads kcore independently, and loading it in many workers at once is safe.
 
+## ML-DSA-87 (FIPS 204), experimental
+
+The `mldsa` namespace export provides ML-DSA-87: a public key from a 32-byte seed, hedged signing (`mldsa.sign`, the default), the FIPS 204 deterministic variant (`mldsa.signDeterministic`, for reproducible signatures; FIPS 204 prefers hedged signing where side channels matter) and verification (`mldsa.verify`), each with an optional context string of up to 255 bytes. `wallet.getMlDsaPublicKey()` and `wallet.signMlDsa(message)` use a key derived from the wallet.
+
+This is a library-level primitive. Molecules are still signed with WOTS+; nothing on the ledger uses ML-DSA, and the wallet key derivation may change before it does.
+
+Backend: `@noble/post-quantum`; a loaded kcore 0.3.0+ binding takes over. Specification and test vectors: `docs/ML_DSA_SPECIFICATION.md` and `sdks/shared-test-results/mldsa-vectors.json` in the KnishIOClientSDK repository.
+
 ## Getting Help
 
 Knish.IO is under active development, and our team is ready to assist with integration questions. The best way to seek help is to stop by our [Telegram Support Channel](https://t.me/wishknish). You can also [send us a contact request](https://knish.io/contact) via our website.
