@@ -233,6 +233,10 @@ export const KnishIOClientConfigSchema = z.object({
   // Pluggable hardware envelope encryption secret storage provider
   secretStorage: z.unknown().optional(),
   mlKemParameterSet: z.union([z.literal(1024), z.literal(768)]).optional(),
+  // SHA-256 (64 hex) of the validator's ML-KEM key; the client checks the format itself
+  validatorKeyFingerprint: z.string().optional(),
+  // Allow GraphQL subscriptions (never encrypted) while encryption is on
+  allowPlaintextSubscriptions: z.boolean().optional(),
   otsVersion: z.union([z.literal(1), z.literal(2)]).optional()
 }).strict()
 

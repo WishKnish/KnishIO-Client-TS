@@ -15,6 +15,23 @@ detail, the entry says so instead of guessing.
 
 ## [Unreleased]
 
+### Added
+
+- Validator key pin: the `KnishIOClient` option `validatorKeyFingerprint` and
+  `setValidatorKeyFingerprint()` (64 hex characters, the lowercase hex SHA-256 of the validator's
+  raw ML-KEM public key, as the validator computes its `kem_fingerprint`). With a pin set,
+  `setAuthToken` throws `CodeException` for a validator key that is absent, not strict base64 or of
+  another fingerprint, before anything is stored. Unset, any key is accepted as before.
+
+### Changed
+
+- Subscriptions are refused while encryption is on: they travel over the WebSocket without the
+  CipherHash envelope. `GraphQLClient.subscribe` and `subscription` throw `CodeException` unless the
+  client is built with `allowPlaintextSubscriptions: true`. Clients without encryption are
+  unaffected.
+- `randomString` throws when `crypto.getRandomValues` is unavailable instead of falling back to
+  `Math.random`. Its callers include `generateSecret()` without a seed.
+
 ## [1.9.0] — 2026-12-07
 
 ### Added

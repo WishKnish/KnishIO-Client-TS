@@ -82,21 +82,17 @@ export function randomString(
 ): string {
   if (length <= 0) return ''
   
-  let result = ''
-  
-  // Use crypto.getRandomValues if available (browser/Node.js crypto)
-  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
-    const randomValues = new Uint8Array(length)
-    crypto.getRandomValues(randomValues)
+  // Only a cryptographic generator is acceptable: these strings seed secrets and identifiers.
+  if (typeof crypto === 'undefined' || !crypto.getRandomValues) {
+    throw new Error('randomString: crypto.getRandomValues is unavailable; refusing a non-cryptographic generator')
+  }
 
-    for (let i = 0; i < length; i++) {
-      result += alphabet.charAt(randomValues[i]! % alphabet.length)
-    }
-  } else {
-    // Fallback to Math.random (less secure but compatible)
-    for (let i = 0; i < length; i++) {
-      result += alphabet.charAt(Math.floor(Math.random() * alphabet.length))
-    }
+  let result = ''
+  const randomValues = new Uint8Array(length)
+  crypto.getRandomValues(randomValues)
+
+  for (let i = 0; i < length; i++) {
+    result += alphabet.charAt(randomValues[i]! % alphabet.length)
   }
   
   return result

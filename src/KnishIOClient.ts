@@ -53,6 +53,8 @@ import {
   generateSecret,
   generateBatchId
 } from '@/libraries/crypto'
+import { base64ToHex } from '@/libraries/strings'
+import JsSHA from 'jssha'
 import { Thumbmark } from '@thumbmarkjs/thumbmarkjs'
 import Molecule from '@/core/Molecule'
 import Wallet from '@/core/Wallet'
@@ -150,6 +152,22 @@ import type {
   TransferRecipientInput
 } from '@/types'
 
+/** Standard base64 with padding: the only encoding the validator uses for its ML-KEM key. */
+const STRICT_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
+
+/**
+ * Lowercase hex SHA-256 of the raw bytes of a base64 ML-KEM public key (the validator's
+ * `kem_fingerprint` rule), or null when the value is not strict standard base64.
+ */
+function kemFingerprint(pubkey: string): string | null {
+  if (!STRICT_BASE64.test(pubkey)) {
+    return null
+  }
+  const sha = new JsSHA('SHA-256', 'HEX')
+  sha.update(base64ToHex(pubkey))
+  return sha.getHash('HEX').toLowerCase()
+}
+
 /**
  * Base client class providing a powerful but user-friendly wrapper
  * around complex Knish.IO ledger transactions.
@@ -172,6 +190,8 @@ export default class KnishIOClient {
   private $__authToken: AuthToken | null = null
   private $__authInProcess: boolean = false
   private $__mlKemParameterSet: 1024 | 768 = 1024
+  // Lowercase hex SHA-256 of the validator's ML-KEM key; null = no pin
+  private $__validatorKeyFingerprint: string | null = null
   private $__otsVersion: 1 | 2 = 2
   private $__remainderWallet: Wallet | null = null
   private lastMoleculeQuery: Mutation | null = null
@@ -197,6 +217,8 @@ export default class KnishIOClient {
     defaultRequestPolicy?: RequestPolicy | null
     secretStorage?: ISecretStorageProvider | null
     mlKemParameterSet?: 1024 | 768
+    validatorKeyFingerprint?: string
+    allowPlaintextSubscriptions?: boolean
     otsVersion?: 1 | 2
   }) {
     // Phase 2 Enhancement: Use standardized configuration validation
@@ -249,6 +271,8 @@ export default class KnishIOClient {
       logging,
       defaultRequestPolicy,
       mlKemParameterSet: config.mlKemParameterSet ?? 1024,
+      validatorKeyFingerprint: config.validatorKeyFingerprint ?? null,
+      allowPlaintextSubscriptions: config.allowPlaintextSubscriptions ?? false,
       otsVersion: config.otsVersion ?? 2
     })
 
@@ -269,6 +293,8 @@ export default class KnishIOClient {
     logging = false,
     defaultRequestPolicy = null,
     mlKemParameterSet = 1024,
+    validatorKeyFingerprint = null,
+    allowPlaintextSubscriptions = false,
     otsVersion = 2
   }: {
     uri: string | string[]
@@ -279,12 +305,15 @@ export default class KnishIOClient {
     logging?: boolean
     defaultRequestPolicy?: RequestPolicy | null
     mlKemParameterSet?: 1024 | 768
+    validatorKeyFingerprint?: string | null
+    allowPlaintextSubscriptions?: boolean
     otsVersion?: 1 | 2
   }): void {
     this.reset()
 
     this.$__logging = logging
     this.setMlKemParameterSet(mlKemParameterSet)
+    this.setValidatorKeyFingerprint(validatorKeyFingerprint)
     this.setOtsVersion(otsVersion)
     this.$__authTokenObjects = {}
 
@@ -306,7 +335,8 @@ export default class KnishIOClient {
         appKey: socket?.appKey || 'knishio'
       },
       serverUri: this.getRandomUri(),
-      encrypt: this.$__encrypt
+      encrypt: this.$__encrypt,
+      allowPlaintextSubscriptions
     })
 
     this.$__serverSdkVersion = serverSdkVersion
@@ -324,6 +354,29 @@ export default class KnishIOClient {
       throw new Error(`KnishIO: unsupported ML-KEM parameter set ${parameterSet}; expected 1024 or 768.`)
     }
     this.$__mlKemParameterSet = paramNum
+    return this
+  }
+
+  /**
+   * The pinned SHA-256 fingerprint (lowercase hex) of the validator's ML-KEM key, or null
+   */
+  getValidatorKeyFingerprint(): string | null {
+    return this.$__validatorKeyFingerprint
+  }
+
+  /**
+   * Pins the validator's ML-KEM key: a sign-in whose key does not hash (SHA-256) to this
+   * fingerprint is refused. Accepts 64 hex characters in either case; null removes the pin.
+   */
+  setValidatorKeyFingerprint(fingerprint: string | null | undefined): this {
+    if (fingerprint == null) {
+      this.$__validatorKeyFingerprint = null
+      return this
+    }
+    if (typeof fingerprint !== 'string' || !/^[0-9a-fA-F]{64}$/.test(fingerprint)) {
+      throw new CodeException('validatorKeyFingerprint must be 64 hex characters')
+    }
+    this.$__validatorKeyFingerprint = fingerprint.toLowerCase()
     return this
   }
 
@@ -830,11 +883,30 @@ export default class KnishIOClient {
    * Sets the auth token for this session
    */
   setAuthToken(authToken: AuthToken): void {
+    // Check the validator's key against the pin before anything is stored
+    this.assertValidatorKeyPinned(authToken.getPubkey())
     this.$__authToken = authToken
-    
+
     // Set auth data on the client
     if ('setAuthData' in this.$__client) {
       (this.$__client as any).setAuthData(authToken.getAuthData())
+    }
+  }
+
+  /**
+   * With a fingerprint pinned, refuses a validator ML-KEM key that is absent, not strict base64,
+   * or does not hash to the pin. Without a pin, accepts any key.
+   */
+  private assertValidatorKeyPinned(pubkey: string | null | undefined): void {
+    const pinned = this.$__validatorKeyFingerprint
+    if (!pinned) {
+      return
+    }
+    if (!pubkey) {
+      throw new CodeException('Validator sent no ML-KEM key; a fingerprint is pinned')
+    }
+    if (kemFingerprint(pubkey) !== pinned) {
+      throw new CodeException('Validator ML-KEM key does not match the pinned fingerprint')
     }
   }
 

@@ -91,20 +91,24 @@ export default class GraphQLClient implements IGraphQLClient {
   private serverUri: string
   private socketUri: string | null = null
   private cipherLink: boolean
+  private allowPlaintextSubscriptions: boolean
   private $__subscriptionManager: Map<string, { unsubscribe: () => void }> = new Map()
 
   constructor({
     serverUri,
     socket = null,
-    encrypt = false
+    encrypt = false,
+    allowPlaintextSubscriptions = false
   }: {
     serverUri: string
     socket?: { socketUri: string | null; appKey?: string } | null
     encrypt?: boolean
+    allowPlaintextSubscriptions?: boolean
   }) {
     this.serverUri = serverUri
     this.socketUri = socket?.socketUri || null
     this.cipherLink = !!encrypt
+    this.allowPlaintextSubscriptions = !!allowPlaintextSubscriptions
     this.$__client = this.createUrqlClient({ serverUri, socket, encrypt })
   }
 
@@ -291,6 +295,16 @@ export default class GraphQLClient implements IGraphQLClient {
     })
   }
 
+  /**
+   * Subscriptions travel over the WebSocket without the CipherHash envelope. While encryption is
+   * on they are refused unless the caller opted in, so a subscription never silently downgrades.
+   */
+  private assertSubscriptionAllowed(): void {
+    if (this.cipherLink && !this.allowPlaintextSubscriptions) {
+      throw new CodeException('Subscriptions are not encrypted; refused while encryption is on (set allowPlaintextSubscriptions to allow)')
+    }
+  }
+
   async query<TResult = unknown>(
     request: GraphQLRequest
   ): Promise<GraphQLResponse<TResult>> {
@@ -322,6 +336,7 @@ export default class GraphQLClient implements IGraphQLClient {
   async *subscription<TResult = unknown>(
     request: GraphQLRequest
   ): AsyncIterableIterator<GraphQLResponse<TResult>> {
+    this.assertSubscriptionAllowed()
     const { query, variables } = request
 
     // Create subscription stream
@@ -357,6 +372,7 @@ export default class GraphQLClient implements IGraphQLClient {
     },
     callback: (result: any) => void
   ): { unsubscribe: () => void } {
+    this.assertSubscriptionAllowed()
     const { query, variables, operationName = 'subscription' } = request
 
     const { unsubscribe } = pipe(
