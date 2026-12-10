@@ -72,7 +72,7 @@ jobs:
           echo "OK: no credential in .git/config"
 
       - name: Setup Node 22
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: '22'
           # setup-node v5 caches by default and detects yarn from the committed .yarnrc.yml,
@@ -125,7 +125,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node 22
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: '22'
           # setup-node v5 enables package-manager caching by default (v4 did not). It detects
