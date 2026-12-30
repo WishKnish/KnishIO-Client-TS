@@ -99,8 +99,6 @@ const stackableSource = (ids: string[], batchId: string | null = null): Wallet =
   return source
 }
 
-const CONTINUID_POSITION = 'c0ffee0000000000c0ffee0000000000c0ffee0000000000c0ffee0000000000'
-
 /**
  * A client whose GraphQL transport is stubbed (ContinuID query + accepted ProposeMolecule), so the
  * public createToken builds, signs and "sends" its molecule offline. Returns the token-creation
@@ -109,18 +107,21 @@ const CONTINUID_POSITION = 'c0ffee0000000000c0ffee0000000000c0ffee0000000000c0ff
 const createTokenOffline = async (params: Parameters<KnishIOClient['createToken']>[0]): Promise<Molecule> => {
   const client = new KnishIOClient({ uri: 'https://test.local/graphql', cellSlug: 'vectors', logging: false })
   client.setSecret(SECRET)
-  const pointer = new Wallet({ secret: SECRET, token: 'USER', position: CONTINUID_POSITION })
+  // A new head each time: the previous token creation has used the one before
+  const position = Wallet.generatePosition()
+  const pointer = new Wallet({ secret: SECRET, token: 'USER', position })
   const transport = client.client()
-  const mutate = vi.spyOn(transport, 'mutate').mockResolvedValue({
-    data: { ProposeMolecule: { molecularHash: 'stub', status: 'accepted', reason: null, payload: null } }
-  })
+  const mutate = vi.spyOn(transport, 'mutate').mockImplementation(async request => ({
+    // The node answers for the hash it was sent
+    data: { ProposeMolecule: { molecularHash: (request.variables as any).molecule.molecularHash, status: 'accepted', reason: null, payload: null } }
+  }) as never)
   vi.spyOn(transport, 'query').mockResolvedValue({
     data: {
       ContinuId: {
         address: pointer.address,
         bundleHash: client.getBundle(),
         tokenSlug: 'USER',
-        position: CONTINUID_POSITION,
+        position,
         batchId: null,
         characters: null,
         pubkey: null,

@@ -73,10 +73,7 @@ export default class MutationCreateToken extends MutationProposeMolecule {
       amount,
       meta: meta || {}
     });
-    (this.$__molecule as any).sign({
-      bundle: recipientWallet.bundle
-    });
-    (this.$__molecule as any).check()
+    this.$__molecule.signChecked({ bundle: recipientWallet.bundle })
   }
 
   /**

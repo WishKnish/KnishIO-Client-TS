@@ -65,12 +65,20 @@ import {
 } from '@/exception'
 import type { AtomIsotope } from '@/types'
 
+/** Keeps a one-time key from signing twice */
+export interface SignatureGuard {
+  /** Called with the hash set and nothing signed yet; throws to prevent the signature */
+  beforeSigning(molecule: Molecule): void
+  afterSigning(molecule: Molecule): void
+}
+
 /**
  * Molecule class - Transaction container for KnishIO DLT
  * Essential implementation for basic transactions
  */
 export default class Molecule {
   public status: string | null
+  declare private readonly $__signatureGuard?: SignatureGuard
   public molecularHash: string | null
   public createdAt: string
   public cellSlugOrigin: string | null
@@ -445,6 +453,7 @@ export default class Molecule {
 
     // Only a 64-symbol lowercase base17 hash can be signed
     assertSignableMolecularHash(this.molecularHash)
+    this.$__signatureGuard?.beforeSigning(this)
 
     // Signing atom
     const signingAtom = this.atoms[0]
@@ -488,8 +497,34 @@ export default class Molecule {
         lastPosition = atom.position
       }
     }
+    this.$__signatureGuard?.afterSigning(this)
 
     return lastPosition
+  }
+
+  /**
+   * Has every signature of this molecule checked and recorded by the client it was created for
+   *
+   * @internal
+   */
+  guardSignatures(guard: SignatureGuard): this {
+    // Not enumerable: it is no part of the molecule
+    Object.defineProperty(this, '$__signatureGuard', { value: guard, configurable: true })
+    return this
+  }
+
+  /**
+   * Signs a finished molecule. Its content is checked first, because a signature uses up the
+   * one-time key even when the molecule turns out to be invalid; then the whole is checked.
+   */
+  signChecked({ bundle = null, senderWallet = null }: {
+    bundle?: string | null
+    senderWallet?: Wallet | null
+  } = {}): void {
+    // The checker wants a hash, which only signing computes; content() does not read it
+    new CheckMolecule(Object.create(this, { molecularHash: { value: '' } })).content(senderWallet)
+    this.sign({ bundle })
+    this.check(senderWallet)
   }
 
   /**

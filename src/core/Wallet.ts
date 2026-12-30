@@ -48,7 +48,7 @@ License: https://github.com/WishKnish/KnishIO-Client-TS/blob/master/LICENSE
 
 import JsSHA from 'jssha'
 import { randomString, chunkSubstr } from '@/libraries/strings'
-import { generateBundleHash, generateSecret, shake256, generateBatchId } from '@/libraries/crypto'
+import { generateBundleHash, generateSecret, shake256, generateBatchId, positionNumber } from '@/libraries/crypto'
 import * as kcore from '@/libraries/kcore'
 import WalletCredentialException from '@/exception/WalletCredentialException'
 import { isBundleHash } from '@/types'
@@ -303,15 +303,14 @@ export default class Wallet {
       throw new WalletCredentialException('Wallet::generateKey() - Position is required!')
     }
 
-    // Normalize non-hex secret/position via SHAKE256 (matching JS/Rust SDKs)
+    // Normalize a non-hex secret (and position, in positionNumber) via SHAKE256 (matching JS/Rust SDKs)
     const secretHex = STRICT_HEX.test(secret) ? secret : shake256(secret, 1024)
-    const positionHex = STRICT_HEX.test(position) ? position : shake256(position, 256)
 
     // Converting secret to bigInt
     const bigIntSecret = BigInt(`0x${secretHex}`)
 
     // Adding new position to the user secret to produce the indexed key
-    const indexedKey = bigIntSecret + BigInt(`0x${positionHex}`)
+    const indexedKey = bigIntSecret + positionNumber(position)
 
     // Hashing the indexed key to produce the intermediate key
     const intermediateKeySponge = new JsSHA('SHAKE256', 'TEXT')

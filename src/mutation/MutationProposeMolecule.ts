@@ -52,6 +52,22 @@ import { gql } from '@urql/core'
 import type GraphQLClient from '../libraries/GraphQLClient'
 import type KnishIOClient from '../KnishIOClient'
 import type Molecule from '../core/Molecule'
+import type Wallet from '../core/Wallet'
+import { MolecularHashMissingException, UnknownOutcomeException } from '../exception'
+import { abortable } from '../libraries/abort'
+import { acceptPosition, assertPositionFree, attemptOf, reservePosition } from '../libraries/identityLane'
+import {
+  attachRecovery,
+  createRecoveryHandle,
+  generateRecoverySecret,
+  recoveryDigest,
+  withRecovery,
+  type DispatchRecord,
+  type RecoveryHandle
+} from '../libraries/recovery'
+
+/** The validator's answer when it already stores this hash; its reply omits the stored status */
+const DUPLICATE_REASON = 'Molecule with this hash already exists'
 
 /**
  * MutationProposeMolecule - Foundation for all molecular proposals
@@ -60,6 +76,7 @@ import type Molecule from '../core/Molecule'
 export default class MutationProposeMolecule extends Mutation {
   protected $__molecule: Molecule
   protected $__remainderWallet: any | null = null
+  private $__recoverySecret: string | null = null
 
   /**
    * Create MutationProposeMolecule instance
@@ -67,7 +84,8 @@ export default class MutationProposeMolecule extends Mutation {
   constructor(graphQLClient: GraphQLClient, knishIOClient: KnishIOClient, molecule: Molecule) {
     super(graphQLClient, knishIOClient)
 
-    this.$__molecule = molecule
+    // Whoever built it: what the SDK signs from here on is checked and recorded
+    this.$__molecule = typeof molecule?.guardSignatures === 'function' ? knishIOClient.guardSignatures(molecule) : molecule
     this.$__remainderWallet = null
     this.$__query = gql`
       mutation($molecule: MoleculeInput!) {
@@ -108,18 +126,96 @@ export default class MutationProposeMolecule extends Mutation {
   }
 
   /**
-   * Executes the mutation
-   * Matches JavaScript SDK execute method signature exactly
+   * Reuses the recovery secret of an earlier attempt, so that sending the same molecule again
+   * carries the same digest
    */
-  override async execute({ variables = null }: { variables?: Record<string, any> | null } = {}): Promise<ResponseProposeMolecule | null> {
-    variables = variables || {}
-    variables.molecule = this.molecule()
+  withRecoverySecret(recoverySecret: string): this {
+    this.$__recoverySecret = recoverySecret
+    return this
+  }
 
-    const response = await super.execute({
-      variables
+  /**
+   * Sends the signed molecule once and returns the ledger's decision, accepted or rejected.
+   *
+   * Its signing position signs nothing else in this process, whatever the outcome.
+   *
+   * @throws UnknownOutcomeException when it was, or may have been, sent and no decision came back
+   * @throws InvalidResponseException | UnauthenticatedException with `recovery` set, when the node
+   *   refused it before execution or it could not be sent
+   */
+  override async execute({ variables = null, context = {}, signal = null }: {
+    variables?: Record<string, any> | null
+    context?: Record<string, any>
+    signal?: AbortSignal | null
+  } = {}): Promise<ResponseProposeMolecule> {
+    this.$__request = this.createQuery({ variables })
+    const molecule = this.$__request.variables.molecule
+    const molecularHash: string | null = molecule.molecularHash
+    if (!molecularHash) {
+      throw new MolecularHashMissingException()
+    }
+    assertPositionFree(molecule.bundle, molecule.atoms[0], molecularHash)
+    this.knishIOClient.noteProposal(this)
+
+    const recoverySecret = this.$__recoverySecret ??=
+      attemptOf(molecule)?.recovery.recoverySecret ?? generateRecoverySecret()
+    const handle = (): RecoveryHandle => createRecoveryHandle({
+      molecularHash,
+      recoverySecret,
+      uri: this.uri(),
+      cellSlug: molecule.cellSlug ?? null,
+      molecule
     })
+    if (!attemptOf(molecule)) {
+      // Signed outside this client
+      reservePosition(new UnknownOutcomeException(handle(), null, 'signed'))
+    }
+    const dispatch: DispatchRecord = {}
+    let cause: unknown = null
+    try {
+      if (signal?.aborted) {
+        dispatch.state = 'prepared'
+        throw signal.reason
+      }
+      const reply: any = await abortable(this.client.mutate({
+        ...this.$__request,
+        context: { ...context, ...this.createQueryContext() },
+        extensions: { knishioRecovery: recoveryDigest(molecularHash, recoverySecret) },
+        signal,
+        dispatch
+      }), signal)
+      const { molecularHash: decided, status, reason } = reply.data?.ProposeMolecule ?? {}
+      if (decided === molecularHash &&
+        (status === 'accepted' || (status === 'rejected' && !String(reason ?? '').startsWith(DUPLICATE_REASON)))) {
+        // The decision stands even if the node also reports errors
+        const response = this.createResponse({ data: reply.data })
+        this.$__response = response
+        if (status === 'accepted') {
+          acceptPosition(molecule)
+        } else {
+          const recovery = handle()
+          reservePosition(new UnknownOutcomeException(recovery, null, 'rejected'))
+          attachRecovery(response, recovery)
+        }
+        return response
+      }
+      // Raises what the node reported instead, as the cause
+      this.createResponse(reply)
+    } catch (error) {
+      if (dispatch.state === 'prepared') {
+        // Nothing was sent, but the key has signed
+        throw withRecovery(signal?.aborted ? signal.reason : error, handle())
+      }
+      if (dispatch.state === 'refused' && !signal?.aborted) {
+        reservePosition(new UnknownOutcomeException(handle(), error, 'refused'))
+        throw withRecovery(error, handle())
+      }
+      cause = error
+    }
 
-    return response as ResponseProposeMolecule | null
+    const unknown = new UnknownOutcomeException(handle(), cause)
+    reservePosition(unknown)
+    throw unknown
   }
 
   /**
@@ -138,6 +234,19 @@ export default class MutationProposeMolecule extends Mutation {
     // Convert molecule to GraphQL input format
     // This should match the JavaScript SDK's molecule serialization
     return this.$__molecule.toJSON ? this.$__molecule.toJSON() : this.$__molecule
+  }
+
+  /** Whether the ledger accepted this molecule and its ContinuID atom moved the head to `wallet` */
+  movedHeadTo(wallet: Wallet): boolean {
+    return !!this.$__response?.success() &&
+      this.$__molecule.atoms.some(atom => (atom.isotope as string) === 'I' && atom.position === wallet.position)
+  }
+
+  /**
+   * The first atom: its wallet signs the molecule
+   */
+  signer(): { isotope: string, token: string, position: string | null } | undefined {
+    return this.$__molecule.atoms[0] as any
   }
 
   /**

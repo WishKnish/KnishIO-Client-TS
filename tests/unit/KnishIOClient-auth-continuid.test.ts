@@ -20,10 +20,12 @@ import KnishIOClient from '../../src/KnishIOClient'
 import AuthToken from '../../src/AuthToken'
 import Molecule from '../../src/core/Molecule'
 import Wallet from '../../src/core/Wallet'
-import { AuthorizationRejectedException, WrongTokenTypeException } from '../../src/exception'
+import { AuthorizationRejectedException, InvalidResponseException, WalletCredentialException, WrongTokenTypeException } from '../../src/exception'
 import { generateBundleHash, generateSecret } from '../../src/libraries/crypto'
 
 const CONTINUID_POSITION = 'c0ffee0000000000c0ffee0000000000c0ffee0000000000c0ffee0000000000'
+/** The head after a molecule signed at CONTINUID_POSITION has used it */
+const NEXT_POSITION = 'decaf00000000000decaf00000000000decaf00000000000decaf00000000000'
 
 describe('KnishIOClient::requestProfileAuthToken → createMolecule source wallet', () => {
   let client: KnishIOClient
@@ -32,7 +34,20 @@ describe('KnishIOClient::requestProfileAuthToken → createMolecule source walle
   beforeEach(async () => {
     secret = generateSecret()
     const bundle = generateBundleHash(secret)
-    const pointerWallet = new Wallet({ secret, token: 'USER', position: CONTINUID_POSITION })
+    const headAt = (position: string) => ({
+      data: {
+        ContinuId: {
+          address: new Wallet({ secret, token: 'USER', position }).address,
+          bundleHash: bundle,
+          tokenSlug: 'USER',
+          position,
+          batchId: null,
+          characters: null,
+          pubkey: null,
+          amount: 0
+        }
+      }
+    })
 
     client = new KnishIOClient({
       uri: 'https://test.local/graphql',
@@ -41,35 +56,10 @@ describe('KnishIOClient::requestProfileAuthToken → createMolecule source walle
     })
 
     const transport = client.client()
-    vi.spyOn(transport, 'mutate').mockResolvedValue({
-      data: {
-        ProposeMolecule: {
-          molecularHash: 'stub',
-          status: 'accepted',
-          reason: null,
-          payload: JSON.stringify({
-            token: 'stub-auth-token',
-            time: Math.floor(Date.now() / 1000) + 3600,
-            encrypt: 'false',
-            key: 'stub-server-pubkey'
-          })
-        }
-      }
-    })
-    vi.spyOn(transport, 'query').mockResolvedValue({
-      data: {
-        ContinuId: {
-          address: pointerWallet.address,
-          bundleHash: bundle,
-          tokenSlug: 'USER',
-          position: CONTINUID_POSITION,
-          batchId: null,
-          characters: null,
-          pubkey: null,
-          amount: 0
-        }
-      }
-    })
+    vi.spyOn(transport, 'mutate').mockImplementation(answer('accepted'))
+    vi.spyOn(transport, 'query')
+      .mockResolvedValueOnce(headAt(CONTINUID_POSITION))
+      .mockResolvedValue(headAt(NEXT_POSITION))
 
     await client.requestProfileAuthToken({ secret, encrypt: false })
   })
@@ -82,13 +72,13 @@ describe('KnishIOClient::requestProfileAuthToken → createMolecule source walle
 
   it('signs the next molecule from the ContinuID position, not the auth remainder', async () => {
     const authRemainderPosition = client.getRemainderWallet()!.position
-    expect(authRemainderPosition).not.toBe(CONTINUID_POSITION)
+    expect(authRemainderPosition).not.toBe(NEXT_POSITION)
 
     const getSourceWalletSpy = vi.spyOn(client, 'getSourceWallet')
     const molecule = await client.createMolecule({})
 
     expect(getSourceWalletSpy).toHaveBeenCalledTimes(1)
-    expect(molecule.sourceWallet!.position).toBe(CONTINUID_POSITION)
+    expect(molecule.sourceWallet!.position).toBe(NEXT_POSITION)
   })
 })
 
@@ -106,11 +96,12 @@ type ContinuIdStub = {
   position: string | null
 } | null
 
-function proposal (status: 'accepted' | 'rejected') {
-  return {
+/** The node's decision on a proposal, for the hash it was sent */
+function answer (status: 'accepted' | 'rejected') {
+  return async (request: { variables?: any }): Promise<any> => ({
     data: {
       ProposeMolecule: {
-        molecularHash: 'stub',
+        molecularHash: request.variables.molecule.molecularHash,
         status,
         reason: status === 'rejected' ? 'stub rejection' : null,
         payload: status === 'accepted'
@@ -123,7 +114,7 @@ function proposal (status: 'accepted' | 'rejected') {
           : null
       }
     }
-  }
+  })
 }
 
 /**
@@ -139,7 +130,7 @@ function stubbedClient (secret: string, continuId: ContinuIdStub, statuses: ('ac
   const transport = client.client()
   const mutate = vi.spyOn(transport, 'mutate')
   for (const status of statuses) {
-    mutate.mockResolvedValueOnce(proposal(status))
+    mutate.mockImplementationOnce(answer(status))
   }
   const query = vi.spyOn(transport, 'query').mockResolvedValue({
     data: {
@@ -212,28 +203,61 @@ describe('KnishIOClient::requestProfileAuthToken — proven re-login from the Co
     expect(params.variables).toEqual({ bundle: generateBundleHash(secret), token: 'USER' })
   })
 
-  const unusablePointers: [string, () => ContinuIdStub][] = [
-    ['no ContinuID wallet', () => null],
-    ['a non-USER wallet', () => ({ address: pointerAddress, tokenSlug: 'AUTH', position: CONTINUID_POSITION })],
-    ['an empty position', () => ({ address: pointerAddress, tokenSlug: 'USER', position: '' })],
-    ['an address the secret does not derive at that position', () => ({
-      address: new Wallet({ secret: generateSecret(), token: 'USER', position: CONTINUID_POSITION }).address,
-      tokenSlug: 'USER',
-      position: CONTINUID_POSITION
-    })]
-  ]
-  for (const [label, continuId] of unusablePointers) {
-    it(`signs from a fresh AUTH wallet when the query returns ${label}`, async () => {
-      const { client, mutate } = stubbedClient(secret, continuId(), ['accepted'])
+  it('signs from a fresh AUTH wallet when the identity has no ContinuID wallet', async () => {
+    const { client, mutate } = stubbedClient(secret, null, ['accepted'])
+
+    await client.requestProfileAuthToken({ secret, encrypt: false })
+
+    expect(mutate).toHaveBeenCalledTimes(1)
+    const [signer] = proposedAtoms(mutate, 0)
+    expect(signer.isotope).toBe('U')
+    expect(signer.token).toBe('AUTH')
+    expect(signer.position).not.toBe(CONTINUID_POSITION)
+    expect(client.getAuthToken()!.getWallet()!.token).toBe('AUTH')
+  })
+
+  it('signs and proposes nothing when the secret does not derive the ContinuID wallet', async () => {
+    const address = new Wallet({ secret: generateSecret(), token: 'USER', position: CONTINUID_POSITION }).address
+    const { client, mutate } = stubbedClient(secret, { address, tokenSlug: 'USER', position: CONTINUID_POSITION }, ['accepted'])
+    const sign = vi.spyOn(Molecule.prototype, 'sign')
+
+    try {
+      await expect(client.requestProfileAuthToken({ secret, encrypt: false })).rejects.toBeInstanceOf(WalletCredentialException)
+      expect(sign).not.toHaveBeenCalled()
+    } finally {
+      sign.mockRestore()
+    }
+    expect(mutate).not.toHaveBeenCalled()
+    expect(client.getAuthToken()).toBeNull()
+  })
+
+  for (const [headVersion, clientVersion] of [[1, 1], [1, 2], [2, 1], [2, 2]] as const) {
+    it(`signs from a ContinuID wallet derived at OTS version ${headVersion} with a client at version ${clientVersion}`, async () => {
+      const address = new Wallet({ secret, token: 'USER', position: CONTINUID_POSITION, otsVersion: headVersion }).address!
+      const { client, mutate } = stubbedClient(secret, { address, tokenSlug: 'USER', position: CONTINUID_POSITION }, ['accepted'])
+      client.setOtsVersion(clientVersion)
 
       await client.requestProfileAuthToken({ secret, encrypt: false })
 
       expect(mutate).toHaveBeenCalledTimes(1)
       const [signer] = proposedAtoms(mutate, 0)
-      expect(signer.isotope).toBe('U')
-      expect(signer.token).toBe('AUTH')
-      expect(signer.position).not.toBe(CONTINUID_POSITION)
-      expect(client.getAuthToken()!.getWallet()!.token).toBe('AUTH')
+      expect([signer.token, signer.position, signer.walletAddress]).toEqual(['USER', CONTINUID_POSITION, address])
+    })
+  }
+
+  const invalidPointers: [string, () => ContinuIdStub][] = [
+    ['a non-USER wallet', () => ({ address: pointerAddress, tokenSlug: 'AUTH', position: CONTINUID_POSITION })],
+    ['an empty position', () => ({ address: pointerAddress, tokenSlug: 'USER', position: '' })],
+    ['no address', () => ({ address: null, tokenSlug: 'USER', position: CONTINUID_POSITION })]
+  ]
+  for (const [label, continuId] of invalidPointers) {
+    it(`signs and proposes nothing when the query returns ${label}`, async () => {
+      const { client, mutate } = stubbedClient(secret, continuId(), [])
+
+      await expect(client.requestProfileAuthToken({ secret, encrypt: false })).rejects.toBeInstanceOf(InvalidResponseException)
+
+      expect(mutate).not.toHaveBeenCalled()
+      expect(client.getAuthToken()).toBeNull()
     })
   }
 
@@ -271,11 +295,6 @@ describe('KnishIOClient::requestProfileAuthToken — proven re-login from the Co
   })
 })
 
-/** The client's private re-entrancy guard: true only while a login is running. */
-function authInProcess (client: KnishIOClient): unknown {
-  return Reflect.get(client, '$__authInProcess')
-}
-
 /** A token that `executeQuery` treats as expired, so the next request refreshes the login. */
 function expiredToken (secret: string): AuthToken {
   return AuthToken.create(
@@ -284,7 +303,7 @@ function expiredToken (secret: string): AuthToken {
   )
 }
 
-describe('KnishIOClient auth-in-progress guard', () => {
+describe('KnishIOClient token refresh', () => {
   let secret: string
   let pointer: ContinuIdStub
 
@@ -297,13 +316,24 @@ describe('KnishIOClient auth-in-progress guard', () => {
     }
   })
 
-  it('is released after a rejected login, so an expired token is refreshed by the next request', async () => {
-    const { client, mutate } = stubbedClient(secret, pointer, ['rejected', 'rejected', 'accepted'])
+  it('still refreshes an expired token by the next request after a rejected login', async () => {
+    const { client, mutate, query } = stubbedClient(secret, pointer, ['rejected', 'rejected', 'accepted'])
 
     await expect(client.requestAuthToken({ secret, encrypt: false }))
       .rejects.toBeInstanceOf(AuthorizationRejectedException)
     expect(mutate).toHaveBeenCalledTimes(2)
-    expect(authInProcess(client)).toBe(false)
+
+    // The rejected login has used the old head, so the ledger names another one
+    query.mockResolvedValue({
+      data: {
+        ContinuId: {
+          address: new Wallet({ secret, token: 'USER', position: NEXT_POSITION }).address,
+          bundleHash: generateBundleHash(secret),
+          tokenSlug: 'USER',
+          position: NEXT_POSITION
+        }
+      }
+    })
 
     // The next request sees an expired token and logs in again before it runs.
     client.setAuthToken(expiredToken(secret))
@@ -311,11 +341,11 @@ describe('KnishIOClient auth-in-progress guard', () => {
 
     expect(mutate).toHaveBeenCalledTimes(3)
     expect(proposedAtoms(mutate, 2)[0].token).toBe('USER')
+    expect(proposedAtoms(mutate, 2)[0].position).toBe(NEXT_POSITION)
     expect(client.getAuthToken()!.isExpired()).toBe(false)
-    expect(authInProcess(client)).toBe(false)
   })
 
-  it('is held by a direct requestProfileAuthToken, so its own requests do not start a second login', async () => {
+  it('is not started by the requests of a direct requestProfileAuthToken', async () => {
     const { client, mutate } = stubbedClient(secret, pointer, ['accepted', 'accepted'])
     client.setAuthToken(expiredToken(secret))
 
@@ -324,10 +354,9 @@ describe('KnishIOClient auth-in-progress guard', () => {
     expect(mutate).toHaveBeenCalledTimes(1)
     expect(proposedAtoms(mutate, 0)[0].token).toBe('USER')
     expect(client.getAuthToken()!.isExpired()).toBe(false)
-    expect(authInProcess(client)).toBe(false)
   })
 
-  it('is held by a direct requestGuestAuthToken, so its request does not start a second login', async () => {
+  it('is not started by the request of a direct requestGuestAuthToken', async () => {
     const { client, mutate } = stubbedClient(secret, pointer, [])
     mutate.mockResolvedValue({
       data: {
@@ -339,7 +368,6 @@ describe('KnishIOClient auth-in-progress guard', () => {
     await client.requestGuestAuthToken({ cellSlug: 'test', encrypt: false })
 
     expect(mutate).toHaveBeenCalledTimes(1)
-    expect(authInProcess(client)).toBe(false)
   })
 })
 

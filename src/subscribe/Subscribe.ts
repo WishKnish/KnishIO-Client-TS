@@ -70,11 +70,16 @@ interface SubscriptionCreateParams {
   variables?: SubscriptionVariables | null
 }
 
+/** One running subscription. Stopping it does not affect any other; repeated calls do nothing. */
+export interface SubscriptionHandle {
+  unsubscribe: () => void
+}
+
 // Type for GraphQL client with subscription support
 // Omit the base's required subscribe/getUri, then re-add as OPTIONAL variants (a passed client may
 // not implement them) — avoids TS2430 (an optional member can't override a required base member).
 interface GraphQLSubscriptionClient extends Omit<IGraphQLClient, 'subscribe' | 'getUri'> {
-  subscribe?: (request: SubscriptionRequest, closure: (result: unknown) => void) => Promise<string>
+  subscribe?: (request: SubscriptionRequest, closure: (result: unknown) => void) => SubscriptionHandle
   getUri?: () => string | null
 }
 
@@ -125,10 +130,10 @@ export default abstract class Subscribe {
   }
 
   /**
-   * Sends the Subscription to a Knish.IO node and returns the operation
+   * Sends the Subscription to a Knish.IO node and returns its handle
    * Type-safe execution with proper error handling
    */
-  async execute(params: SubscriptionExecuteParams): Promise<string> {
+  async execute(params: SubscriptionExecuteParams): Promise<SubscriptionHandle> {
     const { variables = null, closure } = params
     
     if (!closure) {

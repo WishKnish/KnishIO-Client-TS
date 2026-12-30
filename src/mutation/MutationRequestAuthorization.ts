@@ -60,8 +60,7 @@ export default class MutationRequestAuthorization extends MutationProposeMolecul
    */
   override fillMolecule({ meta }: { meta: any }): void {
     this.$__molecule.initAuthorization({ meta })
-    this.$__molecule.sign({})
-    this.$__molecule.check()
+    this.$__molecule.signChecked()
   }
 
   /**

@@ -68,10 +68,12 @@ export default class Mutation extends Query {
    */
   override async execute({ 
     variables = {}, 
-    context = {} 
+    context = {},
+    signal = null
   }: { 
     variables?: Record<string, any>
     context?: Record<string, any> 
+    signal?: AbortSignal | null
   } = {}): Promise<Response | null> {
     this.$__request = this.createQuery({ variables })
 
@@ -83,7 +85,8 @@ export default class Mutation extends Query {
     try {
       const mutationParams = {
         ...this.$__request,
-        context: mergedContext
+        context: mergedContext,
+        ...(signal ? { signal } : {})
       }
       const response = await this.client.mutate(mutationParams)
       this.$__response = await this.createResponseRaw(response)

@@ -50,6 +50,7 @@ import Response from './Response'
 import Dot from '../libraries/Dot'
 import Molecule from '../core/Molecule'
 import type Query from '../query/Query'
+import type { RecoveryHandle } from '../libraries/recovery'
 import type BaseException from '../exception/BaseException'
 import MolecularHashMismatchException from '../exception/MolecularHashMismatchException'
 import SignatureMismatchException from '../exception/SignatureMismatchException'
@@ -61,6 +62,12 @@ import AtomIndexException from '../exception/AtomIndexException'
  */
 export default class ResponseProposeMolecule extends Response {
   private $__clientMolecule: any
+
+  /**
+   * Set when the ledger rejected the molecule. If the reason was temporary, pass it to
+   * `KnishIOClient.resubmit`. Not enumerable, so it stays out of logs.
+   */
+  declare public readonly recovery?: RecoveryHandle
 
   /**
    * Class constructor

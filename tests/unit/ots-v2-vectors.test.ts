@@ -22,6 +22,13 @@ import ResponseWalletList from '../../src/response/ResponseWalletList'
 import ResponseBalance from '../../src/response/ResponseBalance'
 import MutationProposeMolecule from '../../src/mutation/MutationProposeMolecule'
 
+// The frozen vectors sign different molecules at the same fixed positions, each as a program of its
+// own would. The one-molecule-per-position rule is tested in write-lifecycle.test.ts.
+vi.mock('../../src/libraries/identityLane', async original => ({
+  ...await original<typeof import('../../src/libraries/identityLane')>(),
+  assertPositionFree: () => {}
+}))
+
 type KeyCase = { name: string, secret: string, token: string, position: string, expectedKeyV1: string, expectedKeyV2: string, expectedAddressV1: string, expectedAddressV2: string }
 type MoleculeJson = { atoms: Array<{ otsFragment?: string | null }> }
 type OtsV2Vectors = {

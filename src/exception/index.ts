@@ -90,6 +90,7 @@ export { default as DecryptionKeyException } from './DecryptionKeyException'
 export { default as StackableUnitAmountException } from './StackableUnitAmountException'
 export { default as StackableUnitDecimalsException } from './StackableUnitDecimalsException'
 export { default as WalletShadowException } from './WalletShadowException'
+export { default as UnknownOutcomeException } from './UnknownOutcomeException'
 
 // Utility functions and type guards
 export { 
@@ -221,6 +222,7 @@ export const EXCEPTION_TYPES = {
   TRANSFER_TO_SELF_ERROR: 'TRANSFER_TO_SELF_ERROR',
   TRANSFER_UNBALANCED_ERROR: 'TRANSFER_UNBALANCED_ERROR',
   UNAUTHENTICATED_ERROR: 'UNAUTHENTICATED_ERROR',
+  UNKNOWN_OUTCOME_ERROR: 'UNKNOWN_OUTCOME_ERROR',
   WALLET_CREDENTIAL_ERROR: 'WALLET_CREDENTIAL_ERROR',
   WALLET_SHADOW_ERROR: 'WALLET_SHADOW_ERROR',
   WRONG_TOKEN_TYPE_ERROR: 'WRONG_TOKEN_TYPE_ERROR'
@@ -269,5 +271,6 @@ export const EXCEPTION_CODES = {
   MALFORMED_JSON: 'MALFORMED_JSON',
   GRAPHQL_ERROR: 'GRAPHQL_ERROR',
   MISSING_DATA: 'MISSING_DATA',
-  NETWORK_ERROR: 'NETWORK_ERROR'
+  NETWORK_ERROR: 'NETWORK_ERROR',
+  UNKNOWN_OUTCOME: 'UNKNOWN_OUTCOME'
 } as const

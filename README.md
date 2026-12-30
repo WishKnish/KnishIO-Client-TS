@@ -58,6 +58,8 @@ This document will explain both ways.
 
    (**Note:** The `seed` parameter can be a salted combination of username + password, a biometric hash, an existing user identifier from an external authentication process, for example)
 
+   If the secret does not derive the identity's current ContinuID wallet, the login throws `WalletCredentialException` and sends no login: a session opened that way could not write to the ledger. Check that you are using the right secret.
+
 4. Begin using `client` to trigger commands described below...
 
 ### KnishIOClient Methods
@@ -348,6 +350,62 @@ For more granular control, you can work directly with Molecules:
   ```typescript
   const result = await client.executeQuery(myQueryOrMutation, variables);
   ```
+
+## Writes: Order, Cancellation and Unknown Outcomes
+
+Writes of one identity run one at a time, even from several clients in the same process, so you can start several without awaiting each one. Building your own molecule? Do it inside `runExclusive`, and use the client it hands you, so that no other write signs from the same position:
+
+```typescript
+const response = await client.runExclusive(async owner => {
+  const molecule = await owner.createMolecule();
+  molecule.initMeta({ metaType: 'type', metaId: 'id', meta: { key: 'value' }, policy: null });
+  molecule.sign();
+  molecule.check();
+  return owner.executeQuery(await owner.createMoleculeMutation({
+    mutationClass: MutationProposeMolecule,
+    molecule
+  }));
+}, { signal });
+```
+
+`signal` (an optional `AbortSignal`) and `cancelAllQueries()` stop a write that is waiting or has not been signed: nothing is signed or posted.
+
+If the reply to a write is lost, the write may still have been stored. The client then throws `UnknownOutcomeException` instead of reporting a rejection. Its `recovery` handle is plain data. Store it as you would a credential, and use it to find out what happened:
+
+```typescript
+try {
+  await client.createMeta({ metaType, metaId, meta });
+} catch (error) {
+  if (!(error instanceof UnknownOutcomeException)) throw error;
+  const { status } = await client.resolveOutcome(error.recovery);
+  // 'accepted' or 'rejected': final
+  // 'pending': ask again later
+  // 'unknown': the node could not tell; resubmit() safely sends the same signed molecule once more,
+  // signing in for that one request if the session has expired
+  if (status === 'unknown') await client.resubmit(error.recovery);
+}
+```
+
+### One Position, One Molecule
+
+Every signature uses a one-time key. For as long as your program runs, the SDK does not sign a second molecule at a position it has already signed one at, even if the first was never sent. All clients in the program share this record, and changing the node, secret or cell, or logging out, does not clear it.
+
+What that means after a write that was not accepted:
+
+| What happened | What you get | What to do |
+|---|---|---|
+| The node refused it before running it (HTTP 400, 401, 403, 404, 413, 429) | The usual error, with a `recovery` handle | `resubmit(error.recovery)`. It signs in first if the session has ended |
+| The ledger rejected it | The usual response with `success()` `false` and a `recovery` handle | Write again; this works if the ledger moved on to a new position. If it did not and the reason was temporary, `resubmit(response.recovery)`. Otherwise this program cannot use that position again |
+| The outcome is unknown | `UnknownOutcomeException` | `resolveOutcome`, as above |
+| It was signed but not sent (no connection, a failure to encrypt, a failed local check, cancelled after signing) | The usual error, with a `recovery` handle | `resubmit(error.recovery)` once the node can be reached |
+| It failed or was cancelled before it was signed, for example because of invalid input | The usual error, without a handle | Write again |
+
+The record has limits:
+
+- It lives in memory. Another process, a worker thread or a restarted program does not know it. Store the `recovery` handle, and pass it to `resolveOutcome` or `resubmit` before you write again.
+- It covers signatures the SDK makes for a client: every method, and every mutation you fill. A `Molecule` you construct and sign yourself is known only once you submit it.
+
+If the ledger still names the old position, your next write or login throws `UnknownOutcomeException` for the earlier molecule, with its handle, and signs nothing. If a first login is lost, call `resolveOutcome` and log in again once it is `accepted`.
 
 ## The Hard Way: DIY Everything
 

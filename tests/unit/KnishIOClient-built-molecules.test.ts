@@ -62,9 +62,10 @@ beforeEach(() => {
   client = new KnishIOClient({ uri: 'https://test.local/graphql', cellSlug: 'test', logging: false })
   client.setSecret(secret)
   const transport = client.client()
-  mutate = vi.spyOn(transport, 'mutate').mockResolvedValue({
-    data: { ProposeMolecule: { molecularHash: 'stub', status: 'accepted', reason: null, payload: null } }
-  }) as Mock
+  mutate = vi.spyOn(transport, 'mutate').mockImplementation(async request => ({
+    // The node answers for the hash it was sent
+    data: { ProposeMolecule: { molecularHash: (request.variables as any).molecule.molecularHash, status: 'accepted', reason: null, payload: null } }
+  }) as never) as Mock
   vi.spyOn(transport, 'query').mockResolvedValue({
     data: {
       ContinuId: {

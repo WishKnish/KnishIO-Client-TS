@@ -20,8 +20,7 @@ export default class MutationPeering extends MutationProposeMolecule {
    */
   override fillMolecule({ host }: { host: string }): void {
     (this.$__molecule as any).initPeering({ host });
-    (this.$__molecule as any).sign({});
-    (this.$__molecule as any).check()
+    this.$__molecule.signChecked()
   }
 
   /**

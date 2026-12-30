@@ -55,6 +55,7 @@ License: https://github.com/WishKnish/KnishIO-Client-TS/blob/master/LICENSE
 // IMPORTS FOR CONST ASSERTIONS
 // =============================================================================
 
+import type { DispatchRecord } from '../libraries/recovery'
 import type { 
   AtomIsotope, 
   KnishIOErrorType,
@@ -388,6 +389,12 @@ export interface GraphQLRequest {
    * and urql falls back to its default cache-first policy.
    */
   context?: Record<string, unknown>
+  /** GraphQL request extensions, sent in the request body */
+  extensions?: Record<string, unknown>
+  /** Aborting it ends this request and closes its connection */
+  signal?: AbortSignal | null
+  /** Filled in by the transport with how far the request got */
+  dispatch?: DispatchRecord
 }
 
 export interface GraphQLResponse<T = unknown> {

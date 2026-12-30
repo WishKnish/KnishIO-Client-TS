@@ -313,6 +313,7 @@ export {
   StackableUnitAmountException,
   StackableUnitDecimalsException,
   WalletShadowException,
+  UnknownOutcomeException,
   ExceptionFactory,
   EXCEPTION_TYPES,
   EXCEPTION_CODES
@@ -357,6 +358,10 @@ export { KcoreUnavailable } from './libraries/kcore'
 // ML-DSA-87 (FIPS 204) primitives: publicKeyFromSeed, sign, signDeterministic, verify, each with an
 // optional context (kcore when available, else noble)
 export * as mldsa from './libraries/mldsa'
+
+export type { RecoveryHandle, MoleculeOutcome, OutcomeStatus } from './libraries/recovery'
+export type { AttemptState } from './exception/UnknownOutcomeException'
+export type { SubscriptionHandle } from './subscribe/Subscribe'
 
 export type {
   SecretStorageMetadata,

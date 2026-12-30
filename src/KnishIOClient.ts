@@ -54,6 +54,9 @@ import {
   generateBatchId
 } from '@/libraries/crypto'
 import { base64ToHex } from '@/libraries/strings'
+import { abortable } from '@/libraries/abort'
+import { acceptPosition, assertPositionFree, attemptOf, inIdentityLane, reservePosition, unresolvedLogin, wroteLast } from '@/libraries/identityLane'
+import { attachRecovery, createRecoveryHandle, generateRecoverySecret, isProtectedUri, withRecovery, type MoleculeOutcome, type RecoveryHandle } from '@/libraries/recovery'
 import JsSHA from 'jssha'
 import { Thumbmark } from '@thumbmarkjs/thumbmarkjs'
 import Molecule from '@/core/Molecule'
@@ -119,9 +122,11 @@ import CreateMoleculeSubscribe from '@/subscribe/CreateMoleculeSubscribe'
 import WalletStatusSubscribe from '@/subscribe/WalletStatusSubscribe'
 import ActiveWalletSubscribe from '@/subscribe/ActiveWalletSubscribe'
 import ActiveSessionSubscribe from '@/subscribe/ActiveSessionSubscribe'
+import type { SubscriptionHandle } from '@/subscribe/Subscribe'
 
 // Exception imports
 import {
+  BaseException,
   CodeException,
   UnauthenticatedException,
   TransferBalanceException,
@@ -133,7 +138,8 @@ import {
   SignatureMismatchException,
   AtomIndexException,
   WalletCredentialException,
-  BatchIdException
+  BatchIdException,
+  UnknownOutcomeException
 } from '@/exception'
 import type { ISecretStorageProvider } from '@/types/storage'
 import MemorySecretStorageProvider from '@/storage/MemorySecretStorageProvider'
@@ -151,6 +157,38 @@ import type {
   RequestPolicy,
   TransferRecipientInput
 } from '@/types'
+
+/** What this client keeps per signing identity (bundle) */
+interface IdentityState {
+  remainderWallet: Wallet | null
+  lastMoleculeQuery: Mutation | null
+  /** Sessions by the node that issued them: a token is never sent to another node */
+  sessions: Map<string, NodeSession>
+}
+
+interface NodeSession {
+  authToken: AuthToken | null
+  encrypt: boolean | null
+}
+
+/** One executeQuery call or write that cancelQuery / cancelAllQueries can reach */
+interface PendingCall {
+  query: Query | Mutation | null
+  variables: Record<string, any> | null
+  controller: AbortController
+}
+
+/** A write's turn: held by the client view its work runs on */
+interface WriteOwner {
+  client: KnishIOClient
+  signal: AbortSignal
+  active: boolean
+  /** The molecule signed last during this turn */
+  signed: UnknownOutcomeException | null
+}
+
+const RECOVER_MOLECULE = 'mutation($molecularHash:String!,$recoverySecret:String!){RecoverMolecule(molecularHash:$molecularHash,recoverySecret:$recoverySecret){molecularHash status reason}}'
+const MOLECULE_STATUS = 'query($hash:String!){moleculeStatus(hash:$hash){molecularHash status reason}}'
 
 /** Standard base64 with padding: the only encoding the validator uses for its ML-KEM key. */
 const STRICT_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
@@ -186,24 +224,17 @@ export default class KnishIOClient {
   // one. null = urql's default (cache-first). Server/sync clients set this to
   // 'network-only' so a long-lived client never serves a stale cached read.
   private $__defaultRequestPolicy: RequestPolicy | null = null
-  private $__authTokenObjects: Record<string, AuthToken | null> = {}
   private $__authToken: AuthToken | null = null
-  private $__authInProcess: boolean = false
   private $__mlKemParameterSet: 1024 | 768 = 1024
   // Lowercase hex SHA-256 of the validator's ML-KEM key; null = no pin
   private $__validatorKeyFingerprint: string | null = null
   private $__otsVersion: 1 | 2 = 2
-  private $__remainderWallet: Wallet | null = null
-  private lastMoleculeQuery: Mutation | null = null
-  private abortControllers: Map<string, AbortController> = new Map()
+  private $__identities: Map<string, IdentityState> = new Map()
+  private $__pendingCalls: Set<PendingCall> = new Set()
+  private $__writer: symbol = Symbol('KnishIOClient')
+  // Set only on the view of this client that a write runs on (withMoleculeLock)
+  private $__owner: WriteOwner | null = null
   private $__capabilityCache: Record<string, boolean> = {}
-  // Promise-chain mutex serializing MutationProposeMolecule submissions on this
-  // client. Without it, concurrent createMolecule() calls both query the same
-  // ContinuID position and both sign with it — the second is rejected with
-  // OTS position reuse. Auth-token flow (MutationRequestAuthorization) inherits
-  // from MutationProposeMolecule so it's covered by the same lock.
-  private $__moleculeChain: Promise<unknown> = Promise.resolve()
-
   /**
    * Enhanced constructor with standardized configuration validation (Phase 2 Enhancement)
    */
@@ -315,16 +346,11 @@ export default class KnishIOClient {
     this.setMlKemParameterSet(mlKemParameterSet)
     this.setValidatorKeyFingerprint(validatorKeyFingerprint)
     this.setOtsVersion(otsVersion)
-    this.$__authTokenObjects = {}
 
     this.setUri(uri)
 
     if (cellSlug) {
       this.setCellSlug(cellSlug)
-    }
-
-    for (const url of this.$__uris) {
-      this.$__authTokenObjects[url] = null
     }
 
     this.log('info', `KnishIOClient::initialize() - Initializing new Knish.IO client session for SDK version ${serverSdkVersion}...`)
@@ -433,15 +459,17 @@ export default class KnishIOClient {
    * Switch encryption on/off
    */
   switchEncryption(encrypt: boolean): boolean {
+    this.updateSession({ encrypt })
     if (this.$__encrypt === encrypt) {
       return false
     }
     this.log('info', `KnishIOClient::switchEncryption() - Forcing encryption ${encrypt ? 'on' : 'off'} to match node...`)
 
-    // Set encryption
-    this.$__encrypt = encrypt
-    if ('setEncryption' in this.$__client) {
-      (this.$__client as any).setEncryption(encrypt)
+    for (const client of this.sessionHolders()) {
+      client.$__encrypt = encrypt
+      if ('setEncryption' in client.$__client) {
+        (client.$__client as any).setEncryption(encrypt)
+      }
     }
     return true
   }
@@ -496,9 +524,58 @@ export default class KnishIOClient {
     this.$__secretStorage = null
     this.$__encrypt = false
     this.$__authToken = null
-    this.$__remainderWallet = null
-    this.lastMoleculeQuery = null
+    for (const identity of this.$__identities.values()) {
+      identity.remainderWallet = null
+      identity.lastMoleculeQuery = null
+      identity.sessions.clear()
+    }
     this.$__capabilityCache = {}
+  }
+
+  private identity(bundle: string = this.$__bundle): IdentityState {
+    let identity = this.$__identities.get(bundle)
+    if (!identity) {
+      identity = { remainderWallet: null, lastMoleculeQuery: null, sessions: new Map() }
+      this.$__identities.set(bundle, identity)
+    }
+    return identity
+  }
+
+  /**
+   * The identity's session at a node. A token set before any secret serves whichever identity
+   * follows.
+   */
+  private sessionAt(uri: string, bundle: string = this.$__bundle): NodeSession | null {
+    return this.identity(bundle).sessions.get(uri) ?? this.$__identities.get('')?.sessions.get(uri) ?? null
+  }
+
+  /** Whether a session has expired, or its node has refused the token as unknown */
+  private hasEnded(authToken: AuthToken | null): boolean {
+    return !!authToken && (authToken.isExpired() || !!this.$__client.hasRefused?.(authToken.getToken()))
+  }
+
+  /** Records what is known of this identity's session at the current node */
+  private updateSession(change: Partial<NodeSession>): void {
+    const uri = this.$__client.getUri()
+    const { sessions } = this.identity()
+    sessions.set(uri, { authToken: null, encrypt: null, ...sessions.get(uri), ...change })
+  }
+
+  private get $__remainderWallet(): Wallet | null {
+    return this.identity().remainderWallet
+  }
+
+  private set $__remainderWallet(wallet: Wallet | null) {
+    this.identity().remainderWallet = wallet
+  }
+
+  /** The mutation whose success makes the remainder wallet the identity's next source */
+  private get lastMoleculeQuery(): Mutation | null {
+    return this.identity().lastMoleculeQuery
+  }
+
+  private set lastMoleculeQuery(mutation: Mutation | null) {
+    this.identity().lastMoleculeQuery = mutation
   }
 
   /**
@@ -519,17 +596,35 @@ export default class KnishIOClient {
     }
     // Update the underlying GraphQL client's URI
     if (this.$__client && 'setUri' in this.$__client) {
-      (this.$__client as any).setUri(this.getRandomUri())
+      const previous = this.$__client.getUri()
+      const next = this.getRandomUri();
+      (this.$__client as any).setUri(next)
+      if (next !== previous) {
+        this.adoptSessionAt(next)
+      }
+    }
+  }
+
+  /** Continues with the session this identity already has at a node, or with none */
+  private adoptSessionAt(uri: string): void {
+    const session = this.sessionAt(uri)
+    // The next write asks this node for the head
+    this.lastMoleculeQuery = null
+    this.$__authToken = session?.authToken ?? null
+    if ('setAuthData' in this.$__client) {
+      (this.$__client as any).setAuthData(this.$__authToken?.getAuthData() ?? { token: '', pubkey: '' })
+    }
+    // Without a session there, encryption stays as it is: requests then fail until the next login
+    if (this.$__authToken && typeof session?.encrypt === 'boolean') {
+      this.switchEncryption(session.encrypt)
     }
   }
 
   /**
    * Sets the WebSocket (subscription) endpoint for this session.
    *
-   * F-8a (cross-SDK parity, 2026-06-03): `setUri` only updates the HTTP endpoint; the
-   * subscription socket is built once from the `socket.socketUri` passed at
-   * construction. This lets a caller re-point the socket when the endpoint changes
-   * (mirrors the JS SDK's `setSocketUri`).
+   * A socket belongs to a node: `setUri` to another node stops the running subscriptions and
+   * drops the socket, so call this after `setUri`. Going back to a node restores its socket.
    */
   setSocketUri(socketUri: string): void {
     if (this.$__client && 'setSocketUri' in this.$__client) {
@@ -637,6 +732,31 @@ export default class KnishIOClient {
   }
 
   /**
+   * The next source wallet without asking for the head: the USER remainder of the last molecule
+   * this client sent, if this node accepted it and no other client has written since
+   */
+  private carriedWallet(): Wallet | null {
+    const last = this.lastMoleculeQuery
+    const wallet = this.getRemainderWallet()
+    return wallet?.token === 'USER' &&
+      last instanceof MutationProposeMolecule &&
+      last.movedHeadTo(wallet) &&
+      last.uri() === this.$__client.getUri() &&
+      wroteLast(this.$__bundle, this.$__writer)
+      ? wallet
+      : null
+  }
+
+  /**
+   * Called for every molecule about to be sent: only the latest can supply the next source
+   *
+   * @internal
+   */
+  noteProposal(mutation: MutationProposeMolecule): void {
+    this.lastMoleculeQuery = mutation
+  }
+
+  /**
    * Instantiates a new Molecule and prepares this client session to operate on it
    * Matches JavaScript SDK createMolecule implementation
    */
@@ -661,6 +781,7 @@ export default class KnishIOClient {
       }
     }
 
+    this.$__owner?.signal.throwIfAborted()
     secret = secret || this.getSecret()
     bundle = bundle || this.getBundle()
 
@@ -669,34 +790,22 @@ export default class KnishIOClient {
     // This position is needed by addContinuIdAtom() for previousPosition metadata.
     let continuIdPosition: string | null = null
     if (sourceWallet && sourceWallet.token !== 'USER') {
-      if (this.lastMoleculeQuery &&
-        this.getRemainderWallet() &&
-        this.getRemainderWallet()?.token === 'USER' &&
-        this.lastMoleculeQuery.response() &&
-        this.lastMoleculeQuery.response()?.success()
-      ) {
+      const carried = this.carriedWallet()
+      if (carried) {
         // Carry-forward: use last successful USER remainder wallet position
-        continuIdPosition = this.getRemainderWallet()?.position || null
+        continuIdPosition = carried.position
         this.log('info', `KnishIOClient::createMolecule() - Captured USER ContinuID position ${continuIdPosition?.substring(0, 16)}... for non-USER source wallet`)
       } else {
         // Query server for current ContinuID position (only the position is needed here, so the
         // head wallet is not re-keyed); a bundle without a ContinuID gets a fresh position
-        const continuId = (await this.queryContinuId({
-          bundle: this.getBundle()
-        }))?.payload() as Wallet | null
+        const continuId = await this.queryHead()
         continuIdPosition = continuId ? continuId.position : Wallet.generatePosition()
         this.log('info', `KnishIOClient::createMolecule() - Queried USER ContinuID position ${continuIdPosition?.substring(0, 16)}... for non-USER source wallet`)
       }
     }
 
     // Sets the source wallet as the last remainder wallet (to maintain ContinuID)
-    if (!sourceWallet &&
-      this.lastMoleculeQuery &&
-      this.getRemainderWallet()?.token === 'USER' &&
-      this.lastMoleculeQuery.response() &&
-      this.lastMoleculeQuery.response()?.success()
-    ) {
-      sourceWallet = this.getRemainderWallet()
+    if (!sourceWallet && (sourceWallet = this.carriedWallet())) {
       this.log('info', `KnishIOClient::createMolecule() - Using carry-forward remainder wallet at position ${sourceWallet?.position?.substring(0, 16)}...`)
     }
 
@@ -704,6 +813,12 @@ export default class KnishIOClient {
     if (!sourceWallet) {
       sourceWallet = await this.getSourceWallet()
     }
+
+    assertPositionFree(bundle, sourceWallet!)
+    this.$__owner?.signal.throwIfAborted()
+
+    // The new remainder belongs to a molecule nobody has accepted yet, so it is not a next source
+    this.lastMoleculeQuery = null
 
     // Set the remainder wallet for the next transaction (always USER token for ContinuID): never
     // below the client's OTS version, so a client set to v2 moves the identity's ContinuID head to v2
@@ -717,7 +832,7 @@ export default class KnishIOClient {
       otsVersion: Math.max(sourceWallet!.otsVersion, this.getOtsVersion()) as 1 | 2
     }))
 
-    return new Molecule({
+    return this.guardSignatures(new Molecule({
       secret,
       bundle,
       sourceWallet,
@@ -727,7 +842,44 @@ export default class KnishIOClient {
       continuIdPosition,
       mlKemParameterSet: this.getMlKemParameterSet(),
       minOtsVersion: this.getOtsVersion()
+    }))
+  }
+
+  /**
+   * Has every later signature of this molecule checked against the positions already used in this
+   * process, and recorded. Both happen inside the synchronous `Molecule.sign`, so nothing can come
+   * between them.
+   *
+   * @internal
+   */
+  guardSignatures(molecule: Molecule): Molecule {
+    return molecule.guardSignatures({
+      beforeSigning: ({ secret, bundle, atoms, molecularHash }) => {
+        // The key belongs to the secret, whatever bundle the molecule claims
+        assertPositionFree(generateBundleHash(secret!), atoms[0]!, molecularHash)
+        assertPositionFree(bundle, atoms[0]!, molecularHash)
+      },
+      afterSigning: signed => this.recordSignature(signed)
     })
+  }
+
+  /** The position is taken from here on, whether or not the molecule is ever sent */
+  private recordSignature(molecule: Molecule): void {
+    const input = molecule.toJSON()
+    if (attemptOf(input)) {
+      return
+    }
+    const attempt = new UnknownOutcomeException(createRecoveryHandle({
+      molecularHash: input.molecularHash,
+      recoverySecret: generateRecoverySecret(),
+      uri: this.$__client.getUri(),
+      cellSlug: input.cellSlug ?? null,
+      molecule: input
+    }), null, 'signed')
+    reservePosition(attempt, generateBundleHash(molecule.secret!))
+    if (this.$__owner) {
+      this.$__owner.signed = attempt
+    }
   }
 
   /**
@@ -758,21 +910,190 @@ export default class KnishIOClient {
   }
 
   /**
-   * Serializes the given async work behind a per-client promise chain. Used to
-   * guarantee that at most one MutationProposeMolecule submission runs at a
-   * time on this client — query position, sign, submit, observe response must
-   * complete before the next one starts, or two callers race for the same OTS
-   * position and the second gets rejected.
+   * Runs `work` as the only write of this client's signing identity: it starts when the identity's
+   * earlier writes have settled, and later ones wait for it. Every method that signs a molecule
+   * runs through here, from choosing the source wallet to reading the reply, so two calls never
+   * sign from the same position, even on different clients in this process. Other identities are
+   * not held up.
    *
-   * `.then(fn, fn)` runs fn whether the previous holder resolved or rejected;
-   * the queue's `.catch` swallows the rejection so a single failure doesn't
-   * poison every subsequent caller, while the rejection still propagates to
-   * the caller whose fn threw.
+   * Use it for molecules you build yourself. Inside `work`, call the client it receives: calls on
+   * the original client wait for `work` to finish.
+   *
+   * Aborting `signal` (or `cancelAllQueries`) before the molecule is sent rejects with the abort
+   * reason and nothing is sent; afterwards the call rejects with UnknownOutcomeException.
    */
-  private withMoleculeLock<T>(fn: () => Promise<T>): Promise<T> {
-    const result = (this.$__moleculeChain as Promise<unknown>).then(fn, fn) as Promise<T>
-    this.$__moleculeChain = result.catch(() => undefined)
-    return result
+  runExclusive<T>(
+    work: (client: KnishIOClient) => Promise<T>,
+    { signal = null }: { signal?: AbortSignal | null } = {}
+  ): Promise<T> {
+    return this.withMoleculeLock(work, { signal })
+  }
+
+  /**
+   * runExclusive for the client's own methods. Work that is already running as the identity's
+   * write calls straight through.
+   *
+   * @param bundle - identity whose turn is taken; defaults to this client's
+   * @param uri - node the work talks to; defaults to this client's
+   * @param refresh - replace an expired access token first
+   * @param query - lets cancelQuery find a proposal the caller built
+   */
+  private async withMoleculeLock<T>(work: (owner: KnishIOClient) => Promise<T>, {
+    signal = null,
+    bundle = this.$__bundle,
+    uri = this.$__client.getUri(),
+    refresh = true,
+    query = null,
+    variables = null
+  }: {
+    signal?: AbortSignal | null
+    bundle?: string
+    uri?: string
+    refresh?: boolean
+    query?: Mutation | null
+    variables?: Record<string, any> | null
+  } = {}): Promise<T> {
+    if (this.$__owner) {
+      // A view kept after its turn has ended queues like any other caller
+      return this.$__owner.active
+        ? await work(this)
+        : await this.$__owner.client.withMoleculeLock(work, { signal, bundle, uri, refresh, query, variables })
+    }
+
+    const call = this.registerCall(query, variables)
+    const cancel = (): void => call.controller.abort(signal?.reason)
+    if (signal?.aborted) {
+      cancel()
+    } else {
+      signal?.addEventListener('abort', cancel, { once: true })
+    }
+
+    // Settings as the caller sees them now, not as they are when the turn comes
+    const settings = {
+      $__secret: this.$__secret,
+      $__bundle: this.$__bundle,
+      $__secretStorage: this.$__secretStorage,
+      $__cellSlug: this.$__cellSlug
+    }
+    const owner: WriteOwner = { client: this, signal: call.controller.signal, active: false, signed: null }
+    let started = false
+
+    // Guests have no identity to share
+    const turn = inIdentityLane(bundle || this.$__writer, this.$__writer, async continued => {
+      if (!continued) {
+        // Another client may have moved the head
+        this.identity(bundle).lastMoleculeQuery = null
+      }
+      owner.signal.throwIfAborted()
+      started = true
+      owner.active = true
+      try {
+        let view = this.ownedView(owner, settings, uri)
+        if (refresh && this.hasEnded(view.$__authToken)) {
+          // Another login would compete with one the ledger may still be deciding
+          const login = unresolvedLogin(view.$__bundle)
+          if (login) {
+            throw login
+          }
+          this.log('info', 'KnishIOClient::withMoleculeLock() - Access token is expired. Getting new one...')
+          await view.requestAuthToken({
+            secret: view.$__secret || (await view.retrieveSecret()) || '',
+            cellSlug: view.$__cellSlug,
+            encrypt: view.$__encrypt
+          })
+          view = this.ownedView(owner, settings, uri)
+        }
+        return await work(view)
+      } catch (error) {
+        const signed = owner.signed && attemptOf(owner.signed.recovery.molecule)
+        // A local failure after signing: only the handle can still use that position
+        throw signed?.attemptState === 'signed' && !(error as { recovery?: unknown } | null)?.recovery
+          ? withRecovery(error, signed.recovery)
+          : error
+      } finally {
+        owner.active = false
+      }
+    })
+
+    try {
+      return await new Promise<T>((resolve, reject) => {
+        // Once started, the work itself decides whether the cancellation came in time
+        const abandon = (): void => { if (!started) reject(owner.signal.reason) }
+        owner.signal.addEventListener('abort', abandon, { once: true })
+        turn.then(resolve, reject)
+        if (owner.signal.aborted) abandon()
+      })
+    } finally {
+      signal?.removeEventListener('abort', cancel)
+      this.$__pendingCalls.delete(call)
+    }
+  }
+
+  /**
+   * This client as one write sees it: identity, cell, node and session stay as they are while the
+   * rest of the program switches them; everything else is shared.
+   */
+  private ownedView(owner: WriteOwner, settings: Record<string, unknown>, uri: string): KnishIOClient {
+    const captured: Record<PropertyKey, unknown> = {
+      ...settings,
+      $__owner: owner,
+      ...this.sessionState(uri, settings.$__bundle as string)
+    }
+    return new Proxy(this, {
+      get: (target, property, view) => Object.hasOwn(captured, property) ? captured[property] : Reflect.get(target, property, view),
+      set: (target, property, value, view) => {
+        if (Object.hasOwn(captured, property)) {
+          captured[property] = value
+          return true
+        }
+        return Reflect.set(target, property, value, view)
+      }
+    })
+  }
+
+  /**
+   * An identity's token, encryption and transport at a node, whichever identity and node this
+   * client serves by now
+   */
+  private sessionState(uri: string, bundle: string): { $__authToken: AuthToken | null, $__encrypt: boolean, $__client: GraphQLClient } {
+    const transport = this.$__client
+    const session = this.sessionAt(uri, bundle)
+    const here = transport.getUri() === uri
+    const authToken = session?.authToken ?? (here ? this.$__authToken : null)
+    const ended = this.hasEnded(authToken)
+    if ((here && authToken === this.$__authToken && !ended) || !('fork' in transport)) {
+      return {
+        $__authToken: this.$__authToken,
+        $__encrypt: this.$__encrypt,
+        $__client: 'fork' in transport ? transport.fork() : transport
+      }
+    }
+    const encrypt = session?.encrypt ?? this.$__encrypt
+    // An ended token is not sent with the login that replaces it
+    const authData = authToken && !ended ? authToken.getAuthData() : { token: '', pubkey: '' }
+    return {
+      $__authToken: authToken,
+      $__encrypt: encrypt,
+      $__client: transport.fork({ uri, session: { ...authData, encrypt } })
+    }
+  }
+
+  /**
+   * The clients a new session belongs to: this one and, on a write's view, the shared client
+   * unless it has moved on to another identity or node.
+   */
+  private sessionHolders(): KnishIOClient[] {
+    const shared = this.$__owner?.client
+    return shared && (!this.$__bundle || shared.$__bundle === this.$__bundle) &&
+      shared.$__client.getUri() === this.$__client.getUri()
+      ? [this, shared]
+      : [this]
+  }
+
+  private registerCall(query: Query | Mutation | null, variables: Record<string, any> | null): PendingCall {
+    const call: PendingCall = { query, variables, controller: new AbortController() }
+    this.$__pendingCalls.add(call)
+    return call
   }
 
   /**
@@ -783,61 +1104,211 @@ export default class KnishIOClient {
     variables: Record<string, any> | null = null,
     context: Record<string, any> = {}
   ): Promise<Response | null> {
-    // Check and refresh authorization token if needed
-    // Guard with $__authInProcess to prevent recursive auth refresh
-    if (this.$__authToken && this.$__authToken.isExpired() && !this.$__authInProcess) {
-      this.log('info', 'KnishIOClient::executeQuery() - Access token is expired. Getting new one...')
-      const authSecret = this.$__secret || (await this.retrieveSecret()) || ''
-      await this.requestAuthToken({
-        secret: authSecret,
-        cellSlug: this.$__cellSlug,
-        encrypt: this.$__encrypt
-      })
-    }
-
-    // Register an AbortController for this request so cancelQuery / cancelAllQueries can abort it.
-    // The transport cannot take the signal (urql replaces the fetch signal with its own), so an
-    // abort rejects this call with an AbortError while the request itself runs to completion.
-    const abortController = new AbortController()
-    const queryKey = this.abortKey(query, variables)
-    this.abortControllers.set(queryKey, abortController)
-    // Executor form: the rejection is wired to an abort listener (ES2022 target has no withResolvers)
-    const aborted = new Promise<never>((_resolve, reject) => {
-      abortController.signal.addEventListener('abort', () => reject(abortController.signal.reason), { once: true })
-    })
-
-    const run = async (): Promise<Response | null> => {
-      if (query instanceof MutationProposeMolecule) {
-        // Molecule submissions are writes — never cached, so no request-policy
-        // context applies; MutationProposeMolecule.execute takes only variables.
-        return await this.withMoleculeLock(async () => {
-          const response = await query.execute({ variables: variables || {} })
-          this.handlePositionDrift(response)
-          return response
-        })
+    if (query instanceof MutationProposeMolecule) {
+      if (!this.$__owner?.active) {
+        // A proposal the caller built and signed: sent as it is, in the identity's turn. A token
+        // refresh would sign a login with the USER wallet the molecule may be signed with already.
+        const signer = query.signer()
+        const refresh = signer?.isotope !== 'U' && signer?.token !== 'USER'
+        return await this.withMoleculeLock(async owner => {
+          if (!refresh && signer?.isotope !== 'U' && owner.hasEnded(owner.$__authToken)) {
+            throw new UnauthenticatedException('KnishIOClient::executeQuery() - The access token expired after this molecule was signed; log in and build it again')
+          }
+          try {
+            return await owner.executeQuery(query, variables, context)
+          } finally {
+            // Not built by this client, so the next write asks the ledger for the head
+            owner.lastMoleculeQuery = null
+          }
+        }, { query, variables, refresh })
       }
-
-      // Execute the query/mutation, forwarding any urql context (e.g.
-      // requestPolicy) assembled by the caller (queryMeta) / createQueryContext().
-      // When the caller did NOT specify a request policy, fall back to this
-      // client's defaultRequestPolicy (e.g. a long-lived server/sync client set
-      // to 'network-only' so it never serves a stale read from the urql cache —
-      // removing the footgun of having to pass network-only on every call).
-      // Precedence: per-call context.requestPolicy > client default > a query's
-      // own createQueryContext() (e.g. ContinuId) > urql default.
-      const effectiveContext = (this.$__defaultRequestPolicy && !(context as Record<string, any>).requestPolicy)
-        ? { requestPolicy: this.$__defaultRequestPolicy, ...context }
-        : context
-      return await query.execute({ variables: variables || {}, context: effectiveContext })
+      try {
+        const response = await query.execute({ variables: variables || {}, context, signal: this.$__owner.signal })
+        this.handlePositionDrift(response)
+        return response
+      } catch (error) {
+        // Nothing is known to have been accepted, so the next write asks the ledger for the head
+        this.$__remainderWallet = null
+        this.lastMoleculeQuery = null
+        throw error
+      }
     }
 
+    // Execute the query/mutation, forwarding any urql context (e.g.
+    // requestPolicy) assembled by the caller (queryMeta) / createQueryContext().
+    // When the caller did NOT specify a request policy, fall back to this
+    // client's defaultRequestPolicy (e.g. a long-lived server/sync client set
+    // to 'network-only' so it never serves a stale read from the urql cache —
+    // removing the footgun of having to pass network-only on every call).
+    // Precedence: per-call context.requestPolicy > client default > a query's
+    // own createQueryContext() (e.g. ContinuId) > urql default.
+    const effectiveContext = (this.$__defaultRequestPolicy && !(context as Record<string, any>).requestPolicy)
+      ? { requestPolicy: this.$__defaultRequestPolicy, ...context }
+      : context
+    const run = (signal: AbortSignal): Promise<Response | null> =>
+      abortable(query.execute({ variables: variables || {}, context: effectiveContext, signal }), signal)
+
+    // Part of a write or login: its token was checked when its turn started
+    if (this.$__owner?.active) {
+      this.$__owner.signal.throwIfAborted()
+      return await run(this.$__owner.signal)
+    }
+
+    const call = this.registerCall(query, variables)
+    const { signal } = call.controller
     try {
-      return await Promise.race([run(), aborted])
+      if (this.hasEnded(this.$__authToken)) {
+        // The login signs a molecule, so it takes a turn; callers waiting here share one login
+        await abortable(this.withMoleculeLock(async () => undefined), signal)
+      }
+      return await run(signal)
     } finally {
-      if (this.abortControllers.get(queryKey) === abortController) {
-        this.abortControllers.delete(queryKey)
+      this.$__pendingCalls.delete(call)
+    }
+  }
+
+  /**
+   * Asks the ledger what became of a molecule that was signed and not accepted. Never logs in, signs
+   * or sends the molecule. `accepted` and `rejected` are final; `pending` means ask again;
+   * `unknown` means the node could not say, which is not a rejection.
+   *
+   * The molecule's signing position signs nothing else in this process, also when the handle comes
+   * from an earlier run of your program. The next write goes ahead once the ledger names another
+   * position for the identity.
+   *
+   * After a lost first login, resolve it here and log in again once it is accepted.
+   *
+   * @param handle - `recovery` of the exception, or the same data restored from storage
+   */
+  async resolveOutcome(handle: RecoveryHandle): Promise<MoleculeOutcome> {
+    this.assertRecoveryHandle(handle)
+    const outcome = await this.recoverMolecule(handle) ?? await this.moleculeStatus(handle) ?? { status: 'unknown', reason: null }
+    const { molecule } = handle
+    if (outcome.status === 'accepted') {
+      acceptPosition(molecule)
+    } else if (outcome.status === 'rejected') {
+      reservePosition(new UnknownOutcomeException(createRecoveryHandle(handle), null, 'rejected'))
+    } else if (outcome.status === 'pending' || !attemptOf(molecule)) {
+      reservePosition(new UnknownOutcomeException(createRecoveryHandle(handle)))
+    }
+    return outcome
+  }
+
+  /**
+   * Sends the identical signed molecule of an unknown or refused attempt once more, to the same
+   * node. Safe because it is not signed again: the ledger stores a molecule at most once.
+   *
+   * Without a live session at that node it signs in first, from a fresh AUTH wallet and for this
+   * one request only: the ContinuID wallet may have signed the molecule already. If that sign-in
+   * fails, the molecule is not sent. When the node turns out to have ended the session, this call
+   * fails with the node's refusal and the next one signs in.
+   *
+   * @throws UnknownOutcomeException when the outcome is still unknown
+   */
+  async resubmit(handle: RecoveryHandle): Promise<ResponseProposeMolecule> {
+    this.assertRecoveryHandle(handle)
+    const { molecule, molecularHash, recoverySecret, uri } = handle
+
+    return await this.withMoleculeLock(async owner => {
+      assertPositionFree(molecule.bundle, molecule.atoms[0], molecularHash)
+      // It was sent before, so its position is taken whatever happens to this request
+      if (!attemptOf(molecule)) {
+        reservePosition(new UnknownOutcomeException(createRecoveryHandle(handle)))
+      }
+      const mutation = new MutationProposeMolecule(
+        molecule.atoms[0].isotope === 'U'
+          ? owner.$__client.fork({ uri, session: null })
+          : await owner.transportFor(handle),
+        owner,
+        molecule as Molecule
+      ).withRecoverySecret(recoverySecret)
+      return await owner.executeQuery(mutation) as ResponseProposeMolecule
+    }, { bundle: molecule.bundle || this.$__bundle, uri, refresh: false })
+  }
+
+  /** A transport with a live session of the identity: the one there is, or one for a single use */
+  private async transportFor(handle: RecoveryHandle): Promise<GraphQLClient> {
+    const { bundle } = handle.molecule
+    const session = this.sessionState(this.$__client.getUri(), bundle)
+    if (session.$__authToken && !this.hasEnded(session.$__authToken)) {
+      return session.$__client
+    }
+    if (this.$__bundle !== bundle || !this.hasSecret()) {
+      throw new UnauthenticatedException('KnishIOClient::resubmit() - Signing in needs the secret of the identity that signed this molecule')
+    }
+
+    const encrypt = this.$__encrypt
+    const wallet = new Wallet({
+      secret: await this.retrieveSecret(),
+      token: 'AUTH',
+      mlKemParameterSet: this.getMlKemParameterSet(),
+      otsVersion: this.getOtsVersion()
+    })
+    let authToken: AuthToken
+    try {
+      authToken = await this.signInWith(wallet, encrypt)
+    } catch (error) {
+      if (error instanceof BaseException && !(error instanceof UnknownOutcomeException)) {
+        // The caller is settling the write; the next attempt signs in from another fresh wallet
+        attachRecovery(error, handle)
+      }
+      throw error
+    }
+    return this.$__client.fork({ session: { ...authToken.getAuthData(), encrypt } })
+  }
+
+  private assertRecoveryHandle(handle: RecoveryHandle): void {
+    if (!handle?.uri || !/^[0-9a-f]{64}$/.test(handle.recoverySecret) || !handle.molecularHash ||
+      handle.molecule?.molecularHash !== handle.molecularHash || !handle.molecule.atoms?.[0]) {
+      throw new CodeException('This is not the recovery handle of an UnknownOutcomeException')
+    }
+  }
+
+  /** The node's answer for a recovery receipt; null when it has none or cannot be asked */
+  private async recoverMolecule({ molecularHash, recoverySecret, uri }: RecoveryHandle): Promise<MoleculeOutcome | null> {
+    // The secret travels encrypted, or over a protected connection without a session
+    const transports: GraphQLClient[] = []
+    if (this.$__client.getUri() === uri && this.$__client.isEncrypted()) {
+      transports.push(this.$__client)
+    }
+    if (isProtectedUri(uri)) {
+      transports.push(this.$__client.fork({ uri, session: null }))
+    }
+    for (const transport of transports) {
+      try {
+        const reply = await transport.mutate<any>({ query: RECOVER_MOLECULE, variables: { molecularHash, recoverySecret } })
+        if (!reply.errors?.length) {
+          return this.outcomeOf(reply.data?.RecoverMolecule, molecularHash)
+        }
+      } catch {
+        // Unreachable, refused or unsupported: this transport cannot answer
       }
     }
+    return null
+  }
+
+  /** The node's answer from an existing session; null when there is none or it cannot see the molecule */
+  private async moleculeStatus({ molecularHash, uri }: RecoveryHandle): Promise<MoleculeOutcome | null> {
+    const { $__authToken: authToken, $__client: transport } = this.sessionState(uri, this.$__bundle)
+    if (!authToken || this.hasEnded(authToken)) {
+      return null
+    }
+    try {
+      const reply = await transport.query<any>({
+        query: MOLECULE_STATUS,
+        variables: { hash: molecularHash },
+        context: { requestPolicy: 'network-only' }
+      })
+      return reply.errors?.length ? null : this.outcomeOf(reply.data?.moleculeStatus, molecularHash)
+    } catch {
+      return null
+    }
+  }
+
+  private outcomeOf(record: any, molecularHash: string): MoleculeOutcome | null {
+    return record?.molecularHash === molecularHash && ['pending', 'accepted', 'rejected'].includes(record.status)
+      ? { status: record.status, reason: record.reason ?? null }
+      : null
   }
 
   /**
@@ -885,11 +1356,14 @@ export default class KnishIOClient {
   setAuthToken(authToken: AuthToken): void {
     // Check the validator's key against the pin before anything is stored
     this.assertValidatorKeyPinned(authToken.getPubkey())
-    this.$__authToken = authToken
+    this.updateSession({ authToken })
 
-    // Set auth data on the client
-    if ('setAuthData' in this.$__client) {
-      (this.$__client as any).setAuthData(authToken.getAuthData())
+    for (const client of this.sessionHolders()) {
+      client.$__authToken = authToken
+      // Set auth data on the client
+      if ('setAuthData' in client.$__client) {
+        (client.$__client as any).setAuthData(authToken.getAuthData())
+      }
     }
   }
 
@@ -927,15 +1401,22 @@ export default class KnishIOClient {
   }
 
   /**
+   * The identity's USER ContinuID wallet, or null when the ledger answers that it has none. Asked
+   * for USER only: without a ContinuID the validator would answer with the newest wallet of any
+   * token, which cannot sign for the identity.
+   */
+  private async queryHead(): Promise<Wallet | null> {
+    return (await this.queryContinuId({ bundle: this.getBundle(), token: 'USER' })).payload()
+  }
+
+  /**
    * Retrieves this session's wallet used for signing the next Molecule
    * Queries ContinuID from the server to get the authoritative position
    * Matches JavaScript SDK getSourceWallet implementation
    */
   async getSourceWallet(): Promise<Wallet> {
-    // Match JavaScript SDK exactly: no try/catch, errors propagate
-    let sourceWallet: Wallet | null = (await this.queryContinuId({
-      bundle: this.getBundle()
-    }))?.payload() as Wallet | null
+    // No try/catch: a failed read must not be taken for a new identity
+    let sourceWallet = await this.queryHead()
 
     if (!sourceWallet) {
       sourceWallet = new Wallet({
@@ -975,77 +1456,79 @@ export default class KnishIOClient {
     batchId?: string | null
     sourceWallet?: Wallet | null
   }): Promise<Response | null> {
-    // Calculate amount & set meta key
-    if (units.length > 0) {
-      // Can't move stackable units AND provide amount
-      if (amount !== null && amount > 0) {
-        throw new StackableUnitAmountException()
+    return this.withMoleculeLock(async owner => {
+      // Calculate amount & set meta key
+      if (units.length > 0) {
+        // Can't move stackable units AND provide amount
+        if (amount !== null && amount > 0) {
+          throw new StackableUnitAmountException()
+        }
+
+        amount = units.length
       }
 
-      amount = units.length
-    }
+      // Ensure amount is set
+      if (amount === null) {
+        amount = 0
+      }
 
-    // Ensure amount is set
-    if (amount === null) {
-      amount = 0
-    }
+      // Get a source wallet
+      if (sourceWallet === null) {
+        sourceWallet = await owner.querySourceWallet({
+          token,
+          amount
+        })
+      }
 
-    // Get a source wallet
-    if (sourceWallet === null) {
-      sourceWallet = await this.querySourceWallet({
+      // Do you have enough tokens?
+      if (sourceWallet === null || Decimal.cmp(Number(sourceWallet.balance), amount) < 0) {
+        throw new TransferBalanceException()
+      }
+
+      // Attempt to get the recipient's wallet
+      const recipientWallet = Wallet.create({
+        bundle: bundleHash,
         token,
+        mlKemParameterSet: owner.getMlKemParameterSet()
+      })
+
+      // Compute the batch ID for the recipient (typically used by stackable tokens)
+      if (batchId !== null) {
+        recipientWallet.batchId = batchId
+      } else {
+        recipientWallet.initBatchId({
+          sourceWallet
+        })
+      }
+
+      // Create a remainder from the source wallet
+      const remainderWallet = sourceWallet.createRemainder(owner.getSecret(), owner.getOtsVersion())
+
+      // Token units splitting
+      sourceWallet.splitUnits(
+        units,
+        remainderWallet,
+        recipientWallet
+      )
+
+      // Build the molecule itself
+      const molecule = await owner.createMolecule({
+        sourceWallet,
+        remainderWallet
+      })
+
+      const query = await owner.createMoleculeMutation({
+        mutationClass: MutationTransferTokens,
+        molecule
+      })
+
+      query.fillMolecule({
+        recipientWallet,
         amount
       })
-    }
 
-    // Do you have enough tokens?
-    if (sourceWallet === null || Decimal.cmp(Number(sourceWallet.balance), amount) < 0) {
-      throw new TransferBalanceException()
-    }
-
-    // Attempt to get the recipient's wallet
-    const recipientWallet = Wallet.create({
-      bundle: bundleHash,
-      token,
-      mlKemParameterSet: this.getMlKemParameterSet()
+      return await owner.executeQuery(query)
     })
-
-    // Compute the batch ID for the recipient (typically used by stackable tokens)
-    if (batchId !== null) {
-      recipientWallet.batchId = batchId
-    } else {
-      recipientWallet.initBatchId({
-        sourceWallet
-      })
-    }
-
-    // Create a remainder from the source wallet
-    const remainderWallet = sourceWallet.createRemainder(this.getSecret(), this.getOtsVersion())
-
-    // Token units splitting
-    sourceWallet.splitUnits(
-      units,
-      remainderWallet,
-      recipientWallet
-    )
-
-    // Build the molecule itself
-    const molecule = await this.createMolecule({
-      sourceWallet,
-      remainderWallet
-    })
-
-    const query = await this.createMoleculeMutation({
-      mutationClass: MutationTransferTokens,
-      molecule
-    })
-
-    query.fillMolecule({
-      recipientWallet,
-      amount
-    })
-
-    return await this.executeQuery(query)
   }
 
   /**
@@ -1067,76 +1550,78 @@ export default class KnishIOClient {
     recipients: TransferRecipientInput[]
     sourceWallet?: Wallet | null
   }): Promise<Response | null> {
-    // Per-recipient amount: stackable -> unit count; fungible -> explicit amount (never both)
-    const amounts: number[] = recipients.map(recipient => {
-      const unitCount = recipient.units ? recipient.units.length : 0
-      if (unitCount > 0) {
-        if (recipient.amount !== null && recipient.amount !== undefined && recipient.amount > 0) {
-          throw new StackableUnitAmountException()
+    return this.withMoleculeLock(async owner => {
+      // Per-recipient amount: stackable -> unit count; fungible -> explicit amount (never both)
+      const amounts: number[] = recipients.map(recipient => {
+        const unitCount = recipient.units ? recipient.units.length : 0
+        if (unitCount > 0) {
+          if (recipient.amount !== null && recipient.amount !== undefined && recipient.amount > 0) {
+            throw new StackableUnitAmountException()
+          }
+          return unitCount
         }
-        return unitCount
-      }
-      return recipient.amount ?? 0
-    })
-
-    const total = amounts.reduce((sum, amount) => sum + amount, 0)
-
-    // Resolve the source (queryBalance now carries tokenUnits, so the split below sees real units)
-    if (sourceWallet === null) {
-      sourceWallet = await this.querySourceWallet({
-        token,
-        amount: total
+        return recipient.amount ?? 0
       })
-    }
 
-    if (sourceWallet === null || Decimal.cmp(Number(sourceWallet.balance), total) < 0) {
-      throw new TransferBalanceException()
-    }
+      const total = amounts.reduce((sum, amount) => sum + amount, 0)
 
-    // Build a shadow recipient wallet per destination + assign a distinct batch id
-    const recipientWallets: Wallet[] = recipients.map(recipient => {
-      const recipientWallet = Wallet.create({
-        bundle: recipient.bundleHash,
-        token,
-        mlKemParameterSet: this.getMlKemParameterSet()
-      })
-      if (recipient.batchId !== null && recipient.batchId !== undefined) {
-        recipientWallet.batchId = recipient.batchId
-      } else {
-        recipientWallet.initBatchId({ sourceWallet: sourceWallet as Wallet })
+      // Resolve the source (queryBalance now carries tokenUnits, so the split below sees real units)
+      if (sourceWallet === null) {
+        sourceWallet = await owner.querySourceWallet({
+          token,
+          amount: total
+        })
       }
-      return recipientWallet
-    })
 
-    // Canonical remainder (carries the source's token/characters; reuses the source batch id)
-    const remainderWallet = sourceWallet.createRemainder(this.getSecret(), this.getOtsVersion())
+      if (sourceWallet === null || Decimal.cmp(Number(sourceWallet.balance), total) < 0) {
+        throw new TransferBalanceException()
+      }
 
-    // Stackable (NFT): partition the source's tokenUnits across source (SENT union), each
-    // recipient (its subset), and remainder (KEPT) BEFORE the molecule is built. No-op for fungible.
-    if (recipients.some(recipient => recipient.units && recipient.units.length > 0)) {
-      sourceWallet.splitUnitsMulti(
-        recipients.map(recipient => recipient.units ?? []),
-        recipientWallets,
+      // Build a shadow recipient wallet per destination + assign a distinct batch id
+      const recipientWallets: Wallet[] = recipients.map(recipient => {
+        const recipientWallet = Wallet.create({
+          bundle: recipient.bundleHash,
+          token,
+          mlKemParameterSet: owner.getMlKemParameterSet()
+        })
+        if (recipient.batchId !== null && recipient.batchId !== undefined) {
+          recipientWallet.batchId = recipient.batchId
+        } else {
+          recipientWallet.initBatchId({ sourceWallet: sourceWallet as Wallet })
+        }
+        return recipientWallet
+      })
+
+      // Canonical remainder (carries the source's token/characters; reuses the source batch id)
+      const remainderWallet = sourceWallet.createRemainder(owner.getSecret(), owner.getOtsVersion())
+
+      // Stackable (NFT): partition the source's tokenUnits across source (SENT union), each
+      // recipient (its subset), and remainder (KEPT) BEFORE the molecule is built. No-op for fungible.
+      if (recipients.some(recipient => recipient.units && recipient.units.length > 0)) {
+        sourceWallet.splitUnitsMulti(
+          recipients.map(recipient => recipient.units ?? []),
+          recipientWallets,
+          remainderWallet
+        )
+      }
+
+      const molecule = await owner.createMolecule({
+        sourceWallet,
         remainderWallet
-      )
-    }
+      })
 
-    const molecule = await this.createMolecule({
-      sourceWallet,
-      remainderWallet
+      const query = await owner.createMoleculeMutation({
+        mutationClass: MutationTransferTokens,
+        molecule
+      })
+
+      query.fillMoleculeMulti({
+        recipientWallets,
+        amounts
+      })
+
+      return await owner.executeQuery(query)
     })
-
-    const query = await this.createMoleculeMutation({
-      mutationClass: MutationTransferTokens,
-      molecule
-    })
-
-    query.fillMoleculeMulti({
-      recipientWallets,
-      amounts
-    })
-
-    return await this.executeQuery(query)
   }
 
   /**
@@ -1179,40 +1664,33 @@ export default class KnishIOClient {
       this.setCellSlug(cellSlug)
     }
 
-    // Auth in process... Cleared in `finally`: a rejected login must not leave the guard set, or
-    // executeQuery never refreshes an expired token again.
-    this.$__authInProcess = true
+    // The login takes the turn of the identity it signs for
+    if (secret) {
+      this.adoptSecret(secret)
+    }
 
-    try {
-      // Auth token response
-      let response: Response
-
-      // Authorized user (profile auth with secret)
-      if (secret) {
-        response = await this.requestProfileAuthToken({
-          secret,
-          encrypt
-        })
-      } else {
-        // Guest auth (no secret)
-        response = await this.requestGuestAuthToken({
-          cellSlug: cellSlug || this.getCellSlug(),
-          encrypt
-        })
-      }
+    return this.withMoleculeLock(async owner => {
+      // Profile auth with a secret, guest auth without
+      const response: Response = secret
+        ? await owner.requestProfileAuthToken({ secret, encrypt })
+        : await owner.requestGuestAuthToken({ cellSlug: cellSlug || owner.getCellSlug(), encrypt })
 
       // Log success
-      if (this.$__authToken) {
-        this.log('info', `KnishIOClient::requestAuthToken() - Successfully retrieved auth token...`)
+      if (owner.$__authToken) {
+        owner.log('info', `KnishIOClient::requestAuthToken() - Successfully retrieved auth token...`)
       }
 
       // Handle encryption if needed
-      this.switchEncryption(encrypt)
+      owner.switchEncryption(encrypt)
 
       return response
-    } finally {
-      // Auth process is stopped
-      this.$__authInProcess = false
+    }, { refresh: false })
+  }
+
+  /** Sets the login's secret, unless this login already runs in that identity's turn */
+  private adoptSecret(secret: string): void {
+    if (!this.$__owner || this.$__secret !== secret) {
+      this.setSecret(secret)
     }
   }
 
@@ -1266,34 +1744,27 @@ export default class KnishIOClient {
   }
 
   /**
-   * The key under which executeQuery registers a pending request's AbortController
-   */
-  private abortKey(query: Query | Mutation, variables: Record<string, any> | null): string {
-    return `${query.constructor.name}_${JSON.stringify(variables || {})}`
-  }
-
-  /**
-   * Cancels a pending executeQuery call made with the same query and variables: its promise
-   * rejects with an AbortError
+   * Cancels a pending executeQuery call made with this query object and the same variables: it
+   * rejects with an AbortError and its connection is closed. A signed molecule that may already
+   * have been sent rejects with UnknownOutcomeException instead.
    */
   cancelQuery(query: Query | Mutation, variables: Record<string, any> | null = null): void {
-    const queryKey = this.abortKey(query, variables)
-    const controller = this.abortControllers.get(queryKey)
-
-    if (controller) {
-      controller.abort()
-      this.abortControllers.delete(queryKey)
+    const sent = JSON.stringify(variables || {})
+    for (const call of this.$__pendingCalls) {
+      if (call.query === query && JSON.stringify(call.variables || {}) === sent) {
+        call.controller.abort()
+      }
     }
   }
 
   /**
-   * Cancel all pending queries
+   * Cancels every pending query and write, including writes waiting for their turn, which are
+   * then neither signed nor sent
    */
   cancelAllQueries(): void {
-    for (const controller of this.abortControllers.values()) {
-      controller.abort()
+    for (const call of this.$__pendingCalls) {
+      call.controller.abort()
     }
-    this.abortControllers.clear()
   }
 
   // =============================================================================
@@ -1821,7 +2292,7 @@ export default class KnishIOClient {
   }: {
     bundle: BundleHash | string | null
     closure: (result: any) => void
-  }): Promise<string> {
+  }): Promise<SubscriptionHandle> {
     const subscribe = this.createSubscribe(CreateMoleculeSubscribe)
 
     return await subscribe.execute({
@@ -1843,7 +2314,7 @@ export default class KnishIOClient {
     bundle: BundleHash | string | null
     token: TokenSlug | string
     closure: (result: any) => void
-  }): Promise<string> {
+  }): Promise<SubscriptionHandle> {
     if (!token) {
       throw new CodeException(`${this.constructor.name}::subscribeWalletStatus() - Token parameter is required!`)
     }
@@ -1868,7 +2339,7 @@ export default class KnishIOClient {
   }: {
     bundle: BundleHash | string | null
     closure: (result: any) => void
-  }): Promise<string> {
+  }): Promise<SubscriptionHandle> {
     const subscribe = this.createSubscribe(ActiveWalletSubscribe)
 
     return await subscribe.execute({
@@ -1890,7 +2361,7 @@ export default class KnishIOClient {
     metaType: MetaType | string
     metaId: MetaId | string
     closure: (result: any) => void
-  }): Promise<string> {
+  }): Promise<SubscriptionHandle> {
     const subscribe = this.createSubscribe(ActiveSessionSubscribe)
 
     return await subscribe.execute({
@@ -1943,72 +2414,74 @@ export default class KnishIOClient {
     batchId?: BatchId | string | null
     units?: Array<string | [string, string?, Record<string, any>?] | TokenUnit> | null
   }): Promise<Response> {
-    this.log('info', `KnishIOClient::createToken() - Creating token ${token}...`)
+    return this.withMoleculeLock(async owner => {
+      owner.log('info', `KnishIOClient::createToken() - Creating token ${token}...`)
 
-    const tokenMeta: Record<string, any> = meta || {}
-    const fungibility = tokenMeta.fungibility
-    let resolvedAmount: number | string = amount ?? 0
+      const tokenMeta: Record<string, any> = meta || {}
+      const fungibility = tokenMeta.fungibility
+      let resolvedAmount: number | string = amount ?? 0
 
-    // For a stackable token, ensure a batch ID is present (mirror JS createToken)
-    if (fungibility === 'stackable') {
-      tokenMeta.batchId = batchId || generateBatchId({})
-    }
-
-    // Token-unit initialization for stackable / nonfungible tokens: the unit IDs ARE the supply.
-    // Meta values are sent as strings (the validator's MetaItemInput.value is a GraphQL String).
-    if (
-      (fungibility === 'stackable' || fungibility === 'nonfungible' || fungibility === 'non-fungible') &&
-      units && units.length > 0
-    ) {
-      if (Number(tokenMeta.decimals ?? 0) > 0) {
-        throw new StackableUnitDecimalsException()
+      // For a stackable token, ensure a batch ID is present (mirror JS createToken)
+      if (fungibility === 'stackable') {
+        tokenMeta.batchId = batchId || generateBatchId({})
       }
-      if (Number(amount ?? 0) > 0) {
-        throw new StackableUnitAmountException()
+
+      // Token-unit initialization for stackable / nonfungible tokens: the unit IDs ARE the supply.
+      // Meta values are sent as strings (the validator's MetaItemInput.value is a GraphQL String).
+      if (
+        (fungibility === 'stackable' || fungibility === 'nonfungible' || fungibility === 'non-fungible') &&
+        units && units.length > 0
+      ) {
+        if (Number(tokenMeta.decimals ?? 0) > 0) {
+          throw new StackableUnitDecimalsException()
+        }
+        if (Number(amount ?? 0) > 0) {
+          throw new StackableUnitAmountException()
+        }
+        resolvedAmount = units.length
+        tokenMeta.splittable = '1'
+        tokenMeta.decimals = '0'
+        // Compact [id, name, metas] triples, the form every other unit operation sends
+        tokenMeta.tokenUnits = JSON.stringify(units.map(unit => {
+          if (typeof unit === 'string') {
+            return new TokenUnit(unit, unit, {}).toData()
+          }
+          if (Array.isArray(unit)) {
+            return new TokenUnit(unit[0], unit[1] ?? unit[0], unit[2] || {}).toData()
+          }
+          return unit.toData()
+        }))
       }
-      resolvedAmount = units.length
-      tokenMeta.splittable = '1'
-      tokenMeta.decimals = '0'
-      // Compact [id, name, metas] triples, the form every other unit operation sends
-      tokenMeta.tokenUnits = JSON.stringify(units.map(unit => {
-        if (typeof unit === 'string') {
-          return new TokenUnit(unit, unit, {}).toData()
-        }
-        if (Array.isArray(unit)) {
-          return new TokenUnit(unit[0], unit[1] ?? unit[0], unit[2] || {}).toData()
-        }
-        return unit.toData()
-      }))
-    }
 
-    // Create the molecule mutation
-    const mutation = await this.createMoleculeMutation({ mutationClass: MutationCreateToken })
+      // Create the molecule mutation
+      const mutation = await owner.createMoleculeMutation({ mutationClass: MutationCreateToken })
 
-    // Create recipient wallet for new tokens
-    const recipientWallet = new Wallet({
-      secret: this.getSecret(),
-      bundle: this.getBundle(),
-      token,
-      batchId: batchId as any,
-      mlKemParameterSet: this.getMlKemParameterSet(),
-      otsVersion: this.getOtsVersion()
+      // Create recipient wallet for new tokens
+      const recipientWallet = new Wallet({
+        secret: owner.getSecret(),
+        bundle: owner.getBundle(),
+        token,
+        batchId: batchId as any,
+        mlKemParameterSet: owner.getMlKemParameterSet(),
+        otsVersion: owner.getOtsVersion()
+      })
+
+      // Initialize the create token mutation
+      await mutation.fillMolecule({
+        recipientWallet,
+        amount: resolvedAmount,
+        meta: tokenMeta
+      })
+
+      // Execute the mutation
+      const response = await owner.executeQuery(mutation)
+
+      if (!response) {
+        throw new CodeException('Token creation failed')
+      }
+
+      return response
     })
-
-    // Initialize the create token mutation
-    await mutation.fillMolecule({
-      recipientWallet,
-      amount: resolvedAmount,
-      meta: tokenMeta
-    })
-
-    // Execute the mutation
-    const response = await this.executeQuery(mutation)
-
-    if (!response) {
-      throw new CodeException('Token creation failed')
-    }
-
-    return response
   }
 
   /**
@@ -2040,88 +2513,90 @@ export default class KnishIOClient {
     meta?: Record<string, any> | null
     batchId?: BatchId | string | null
   }): Promise<Response> {
-    this.log('info', `KnishIOClient::requestTokens() - Requesting ${amount || 'units'} of ${token}...`)
+    return this.withMoleculeLock(async owner => {
+      owner.log('info', `KnishIOClient::requestTokens() - Requesting ${amount || 'units'} of ${token}...`)
 
-    let metaType: string | undefined
-    let metaId: string | undefined
-    const requestMeta: Record<string, any> = meta || {}
-    const unitIds = units ?? []
+      let metaType: string | undefined
+      let metaId: string | undefined
+      const requestMeta: Record<string, any> = meta || {}
+      const unitIds = units ?? []
 
-    // Get the token to learn whether it is stackable (batch id handling)
-    const tokenResponse = await this.executeQuery(this.createQuery(QueryToken), { slug: token })
-    const tokenData = tokenResponse?.data() as Array<{ fungibility?: string }> | null | undefined
-    const isStackable = Array.isArray(tokenData) && tokenData[0]?.fungibility === 'stackable'
+      // Get the token to learn whether it is stackable (batch id handling)
+      const tokenResponse = await owner.executeQuery(owner.createQuery(QueryToken), { slug: token })
+      const tokenData = tokenResponse?.data() as Array<{ fungibility?: string }> | null | undefined
+      const isStackable = Array.isArray(tokenData) && tokenData[0]?.fungibility === 'stackable'
 
-    // NON-stackable tokens & batch ID is NOT NULL - error
-    if (!isStackable && batchId !== null) {
-      throw new BatchIdException('Expected Batch ID = null for non-stackable tokens.')
-    }
-    // Stackable tokens & batch ID is NULL - generate new one
-    if (isStackable && batchId === null) {
-      batchId = generateBatchId({})
-    }
-
-    // Calculate amount & set meta key
-    if (unitIds.length > 0) {
-      // Can't move stackable units AND provide amount
-      if (amount !== null && Number(amount) > 0) {
-        throw new StackableUnitAmountException()
+      // NON-stackable tokens & batch ID is NOT NULL - error
+      if (!isStackable && batchId !== null) {
+        throw new BatchIdException('Expected Batch ID = null for non-stackable tokens.')
+      }
+      // Stackable tokens & batch ID is NULL - generate new one
+      if (isStackable && batchId === null) {
+        batchId = generateBatchId({})
       }
 
-      // Calculating amount based on Unit IDs
-      amount = unitIds.length
-      requestMeta.tokenUnits = JSON.stringify(unitIds)
-    }
-
-    // Are we specifying a specific recipient?
-    if (to) {
-      let recipient: Wallet | string = to
-      if (typeof recipient === 'string') {
-        if (Wallet.isBundleHash(recipient)) {
-          metaType = 'walletBundle'
-          metaId = recipient
-        } else {
-          recipient = Wallet.create({
-            secret: recipient,
-            token,
-            mlKemParameterSet: this.getMlKemParameterSet(),
-            otsVersion: this.getOtsVersion()
-          })
+      // Calculate amount & set meta key
+      if (unitIds.length > 0) {
+        // Can't move stackable units AND provide amount
+        if (amount !== null && Number(amount) > 0) {
+          throw new StackableUnitAmountException()
         }
+
+        // Calculating amount based on Unit IDs
+        amount = unitIds.length
+        requestMeta.tokenUnits = JSON.stringify(unitIds)
       }
 
-      // A Wallet recipient: help the node triangulate the transfer with position and bundle hash
-      if (recipient instanceof Wallet) {
-        metaType = 'wallet'
-        requestMeta.position = recipient.position
-        requestMeta.bundle = recipient.bundle
-        metaId = recipient.address ?? undefined
+      // Are we specifying a specific recipient?
+      if (to) {
+        let recipient: Wallet | string = to
+        if (typeof recipient === 'string') {
+          if (Wallet.isBundleHash(recipient)) {
+            metaType = 'walletBundle'
+            metaId = recipient
+          } else {
+            recipient = Wallet.create({
+              secret: recipient,
+              token,
+              mlKemParameterSet: owner.getMlKemParameterSet(),
+              otsVersion: owner.getOtsVersion()
+            })
+          }
+        }
+
+        // A Wallet recipient: help the node triangulate the transfer with position and bundle hash
+        if (recipient instanceof Wallet) {
+          metaType = 'wallet'
+          requestMeta.position = recipient.position
+          requestMeta.bundle = recipient.bundle
+          metaId = recipient.address ?? undefined
+        }
+      } else {
+        // No recipient, so request tokens for ourselves
+        metaType = 'walletBundle'
+        metaId = owner.getBundle()
       }
-    } else {
-      // No recipient, so request tokens for ourselves
-      metaType = 'walletBundle'
-      metaId = this.getBundle()
-    }
 
-    const mutation = await this.createMoleculeMutation({ mutationClass: MutationRequestTokens })
+      const mutation = await owner.createMoleculeMutation({ mutationClass: MutationRequestTokens })
 
-    mutation.fillMolecule({
-      token,
-      amount: amount as number | string,
-      metaType: metaType as string,
-      metaId: metaId as string,
-      meta: requestMeta,
-      batchId
+      mutation.fillMolecule({
+        token,
+        amount: amount as number | string,
+        metaType: metaType as string,
+        metaId: metaId as string,
+        meta: requestMeta,
+        batchId
+      })
+
+      // Execute the mutation
+      const response = await owner.executeQuery(mutation)
+
+      if (!response) {
+        throw new CodeException('Token request failed')
+      }
+
+      return response
     })
-
-    // Execute the mutation
-    const response = await this.executeQuery(mutation)
-
-    if (!response) {
-      throw new CodeException('Token request failed')
-    }
-
-    return response
   }
 
   /**
@@ -2144,54 +2619,55 @@ export default class KnishIOClient {
     units?: string[] | null
     sourceWallet?: Wallet | null
   }): Promise<Response> {
-    this.log('info', `KnishIOClient::burnTokens() - Burning ${amount || 'units'} of ${token}...`)
+    return this.withMoleculeLock(async owner => {
+      owner.log('info', `KnishIOClient::burnTokens() - Burning ${amount || 'units'} of ${token}...`)
 
-    const unitIds = units ?? []
+      const unitIds = units ?? []
 
-    // Get a source wallet
-    if (!sourceWallet) {
-      sourceWallet = await this.querySourceWallet({
-        token,
-        amount: amount || 0
-      })
-    }
-
-    // Remainder wallet (same token, for V-isotope conservation)
-    const remainderWallet = sourceWallet.createRemainder(this.getSecret(), this.getOtsVersion())
-
-    // Calculate amount & split the units
-    if (unitIds.length > 0) {
-      // Can't burn stackable units AND provide amount
-      if (amount !== null && Number(amount) > 0) {
-        throw new StackableUnitAmountException()
+      // Get a source wallet
+      if (!sourceWallet) {
+        sourceWallet = await owner.querySourceWallet({
+          token,
+          amount: amount || 0
+        })
       }
 
-      // Calculating amount based on Unit IDs
-      amount = unitIds.length
+      // Remainder wallet (same token, for V-isotope conservation)
+      const remainderWallet = sourceWallet.createRemainder(owner.getSecret(), owner.getOtsVersion())
 
-      sourceWallet.splitUnits(unitIds, remainderWallet)
-    }
+      // Calculate amount & split the units
+      if (unitIds.length > 0) {
+        // Can't burn stackable units AND provide amount
+        if (amount !== null && Number(amount) > 0) {
+          throw new StackableUnitAmountException()
+        }
 
-    const molecule = await this.createMolecule({
-      sourceWallet,
-      remainderWallet
+        // Calculating amount based on Unit IDs
+        amount = unitIds.length
+
+        sourceWallet.splitUnits(unitIds, remainderWallet)
+      }
+
+      const molecule = await owner.createMolecule({
+        sourceWallet,
+        remainderWallet
+      })
+      molecule.burnToken({ amount: Number(amount ?? 0) })
+      molecule.signChecked({ bundle: owner.getBundle(), senderWallet: sourceWallet })
+
+      const mutation = await owner.createMoleculeMutation({
+        mutationClass: MutationProposeMolecule,
+        molecule
+      })
+
+      const response = await owner.executeQuery(mutation)
+
+      if (!response) {
+        throw new CodeException('Token burn failed')
+      }
+
+      return response
     })
-    molecule.burnToken({ amount: Number(amount ?? 0) })
-    molecule.sign({ bundle: this.getBundle() })
-    molecule.check(sourceWallet)
-
-    const mutation = await this.createMoleculeMutation({
-      mutationClass: MutationProposeMolecule,
-      molecule
-    })
-
-    const response = await this.executeQuery(mutation)
-
-    if (!response) {
-      throw new CodeException('Token burn failed')
-    }
-
-    return response
   }
 
   /**
@@ -2217,42 +2693,43 @@ export default class KnishIOClient {
     units?: Array<[string, string, Record<string, any>?]> | null
     sourceWallet?: Wallet | null
   }): Promise<Response> {
-    this.log('info', `KnishIOClient::replenishToken() - Replenishing ${amount || 'units'} of ${token}...`)
+    return this.withMoleculeLock(async owner => {
+      owner.log('info', `KnishIOClient::replenishToken() - Replenishing ${amount || 'units'} of ${token}...`)
 
-    let creditedWallet = sourceWallet ?? (await this.queryBalance({ token }))?.payload() as Wallet | null
-    if (!sourceWallet && creditedWallet && !creditedWallet.isShadow()) {
-      this.bindOwnWalletOtsVersion(creditedWallet)
-    }
-    if (!creditedWallet || creditedWallet.isShadow()) {
-      creditedWallet = Wallet.create({
-        secret: this.getSecret(),
-        token,
-        mlKemParameterSet: this.getMlKemParameterSet(),
-        otsVersion: this.getOtsVersion()
+      let creditedWallet = sourceWallet ?? (await owner.queryBalance({ token }))?.payload() as Wallet | null
+      if (!sourceWallet && creditedWallet && !creditedWallet.isShadow()) {
+        owner.bindOwnWalletOtsVersion(creditedWallet)
+      }
+      if (!creditedWallet || creditedWallet.isShadow()) {
+        creditedWallet = Wallet.create({
+          secret: owner.getSecret(),
+          token,
+          mlKemParameterSet: owner.getMlKemParameterSet(),
+          otsVersion: owner.getOtsVersion()
+        })
+      }
+
+      const molecule = await owner.createMolecule({})
+      molecule.replenishToken({
+        creditedWallet,
+        amount: amount === null ? null : Number(amount),
+        units: units ?? []
       })
-    }
+      molecule.signChecked({ bundle: owner.getBundle() })
 
-    const molecule = await this.createMolecule({})
-    molecule.replenishToken({
-      creditedWallet,
-      amount: amount === null ? null : Number(amount),
-      units: units ?? []
+      const mutation = await owner.createMoleculeMutation({
+        mutationClass: MutationReplenishToken,
+        molecule
+      })
+
+      const response = await owner.executeQuery(mutation)
+
+      if (!response) {
+        throw new CodeException('Token replenishment failed')
+      }
+
+      return response
     })
-    molecule.sign({ bundle: this.getBundle() })
-    molecule.check()
-
-    const mutation = await this.createMoleculeMutation({
-      mutationClass: MutationReplenishToken,
-      molecule
-    })
-
-    const response = await this.executeQuery(mutation)
-
-    if (!response) {
-      throw new CodeException('Token replenishment failed')
-    }
-
-    return response
   }
 
   /**
@@ -2277,43 +2754,44 @@ export default class KnishIOClient {
     fusedTokenUnitIds: string[]
     sourceWallet?: Wallet | null
   }): Promise<Response> {
-    this.log('info', `KnishIOClient::fuseToken() - Fusing token units for ${tokenSlug}...`)
+    return this.withMoleculeLock(async owner => {
+      owner.log('info', `KnishIOClient::fuseToken() - Fusing token units for ${tokenSlug}...`)
 
-    if (!sourceWallet) {
-      sourceWallet = (await this.queryBalance({ token: tokenSlug }))?.payload() as Wallet | null
-      if (sourceWallet && !sourceWallet.isShadow()) {
-        this.bindOwnWalletOtsVersion(sourceWallet)
+      if (!sourceWallet) {
+        sourceWallet = (await owner.queryBalance({ token: tokenSlug }))?.payload() as Wallet | null
+        if (sourceWallet && !sourceWallet.isShadow()) {
+          owner.bindOwnWalletOtsVersion(sourceWallet)
+        }
       }
-    }
-    if (!sourceWallet || sourceWallet.isShadow()) {
-      throw new TransferBalanceException('Source wallet is missing or invalid.')
-    }
+      if (!sourceWallet || sourceWallet.isShadow()) {
+        throw new TransferBalanceException('Source wallet is missing or invalid.')
+      }
 
-    const recipientWallet = bundleHash === this.getBundle()
-      ? Wallet.create({ secret: this.getSecret(), token: tokenSlug, mlKemParameterSet: this.getMlKemParameterSet(), otsVersion: this.getOtsVersion() })
-      : Wallet.create({ bundle: bundleHash, token: tokenSlug, mlKemParameterSet: this.getMlKemParameterSet() })
-    recipientWallet.initBatchId({ sourceWallet })
+      const recipientWallet = bundleHash === owner.getBundle()
+        ? Wallet.create({ secret: owner.getSecret(), token: tokenSlug, mlKemParameterSet: owner.getMlKemParameterSet(), otsVersion: owner.getOtsVersion() })
+        : Wallet.create({ bundle: bundleHash, token: tokenSlug, mlKemParameterSet: owner.getMlKemParameterSet() })
+      recipientWallet.initBatchId({ sourceWallet })
 
-    const molecule = await this.createMolecule({
-      sourceWallet,
-      remainderWallet: sourceWallet.createRemainder(this.getSecret(), this.getOtsVersion())
+      const molecule = await owner.createMolecule({
+        sourceWallet,
+        remainderWallet: sourceWallet.createRemainder(owner.getSecret(), owner.getOtsVersion())
+      })
+      molecule.fuseToken({ fusedTokenUnitIds, newTokenUnit, recipientWallet })
+      molecule.signChecked({ bundle: owner.getBundle(), senderWallet: sourceWallet })
+
+      const mutation = await owner.createMoleculeMutation({
+        mutationClass: MutationProposeMolecule,
+        molecule
+      })
+
+      const response = await owner.executeQuery(mutation)
+
+      if (!response) {
+        throw new CodeException('Token fusion failed')
+      }
+
+      return response
     })
-    molecule.fuseToken({ fusedTokenUnitIds, newTokenUnit, recipientWallet })
-    molecule.sign({ bundle: this.getBundle() })
-    molecule.check(sourceWallet)
-
-    const mutation = await this.createMoleculeMutation({
-      mutationClass: MutationProposeMolecule,
-      molecule
-    })
-
-    const response = await this.executeQuery(mutation)
-
-    if (!response) {
-      throw new CodeException('Token fusion failed')
-    }
-
-    return response
   }
 
   // =============================================================================
@@ -2328,31 +2806,33 @@ export default class KnishIOClient {
   }: {
     token: TokenSlug | string
   }): Promise<Response> {
-    this.log('info', `KnishIOClient::createWallet() - Creating wallet for token ${token}...`)
+    return this.withMoleculeLock(async owner => {
+      owner.log('info', `KnishIOClient::createWallet() - Creating wallet for token ${token}...`)
 
-    // Create the molecule mutation
-    const mutation = await this.createMoleculeMutation({ mutationClass: MutationCreateWallet })
+      // Create the molecule mutation
+      const mutation = await owner.createMoleculeMutation({ mutationClass: MutationCreateWallet })
 
-    // Create new wallet for this token
-    const newWallet = new Wallet({
-      secret: this.getSecret(),
-      bundle: this.getBundle(),
-      token,
-      mlKemParameterSet: this.getMlKemParameterSet(),
-      otsVersion: this.getOtsVersion()
+      // Create new wallet for this token
+      const newWallet = new Wallet({
+        secret: owner.getSecret(),
+        bundle: owner.getBundle(),
+        token,
+        mlKemParameterSet: owner.getMlKemParameterSet(),
+        otsVersion: owner.getOtsVersion()
+      })
+
+      // Initialize the create wallet mutation
+      await mutation.fillMolecule(newWallet)
+
+      // Execute the mutation
+      const response = await owner.executeQuery(mutation)
+
+      if (!response) {
+        throw new CodeException('Wallet creation failed')
+      }
+
+      return response
     })
-
-    // Initialize the create wallet mutation
-    await mutation.fillMolecule(newWallet)
-
-    // Execute the mutation
-    const response = await this.executeQuery(mutation)
-
-    if (!response) {
-      throw new CodeException('Wallet creation failed')
-    }
-
-    return response
   }
 
   /**
@@ -2367,42 +2847,44 @@ export default class KnishIOClient {
     batchId?: BatchId | string | null
     molecule?: Molecule | null
   }): Promise<Response> {
-    this.log('info', `KnishIOClient::claimShadowWallet() - Claiming shadow wallet for token ${token}...`)
+    return this.withMoleculeLock(async owner => {
+      owner.log('info', `KnishIOClient::claimShadowWallet() - Claiming shadow wallet for token ${token}...`)
 
-    // Only shadow wallets are claimable: queryWallets also lists the identity's regular wallets
-    const shadowWallets = (await this.queryWallets({ token })).filter(wallet => wallet.isShadow())
+      // Only shadow wallets are claimable: queryWallets also lists the identity's regular wallets
+      const shadowWallets = (await owner.queryWallets({ token })).filter(wallet => wallet.isShadow())
 
-    if (shadowWallets.length === 0) {
-      throw new WalletShadowException('No shadow wallets found')
-    }
+      if (shadowWallets.length === 0) {
+        throw new WalletShadowException('No shadow wallets found')
+      }
 
-    // Find the shadow wallet with matching batchId
-    const shadowWallet = batchId
-      ? shadowWallets.find(w => w.batchId === batchId)
-      : shadowWallets[0]
+      // Find the shadow wallet with matching batchId
+      const shadowWallet = batchId
+        ? shadowWallets.find(w => w.batchId === batchId)
+        : shadowWallets[0]
 
-    if (!shadowWallet) {
-      throw new WalletShadowException('Shadow wallet not found')
-    }
+      if (!shadowWallet) {
+        throw new WalletShadowException('Shadow wallet not found')
+      }
 
-    // Create the molecule mutation
-    const mutation = await this.createMoleculeMutation({ mutationClass: MutationClaimShadowWallet })
+      // Create the molecule mutation
+      const mutation = await owner.createMoleculeMutation({ mutationClass: MutationClaimShadowWallet })
 
-    // Initialize the claim shadow wallet mutation
-    await mutation.fillMolecule({
-      token: token as TokenSlug,
-      batchId: shadowWallet.batchId,
-      otsVersion: this.getOtsVersion()
+      // Initialize the claim shadow wallet mutation
+      await mutation.fillMolecule({
+        token: token as TokenSlug,
+        batchId: shadowWallet.batchId,
+        otsVersion: owner.getOtsVersion()
+      })
+
+      // Execute the mutation
+      const response = await owner.executeQuery(mutation)
+
+      if (!response) {
+        throw new CodeException('Shadow wallet claim failed')
+      }
+
+      return response
     })
-
-    // Execute the mutation
-    const response = await this.executeQuery(mutation)
-
-    if (!response) {
-      throw new CodeException('Shadow wallet claim failed')
-    }
-
-    return response
   }
 
   /**
@@ -2413,33 +2895,35 @@ export default class KnishIOClient {
   }: {
     token: TokenSlug | string
   }): Promise<Response[]> {
-    this.log('info', `KnishIOClient::claimShadowWallets() - Claiming all shadow wallets for token ${token}...`)
+    return this.withMoleculeLock(async owner => {
+      owner.log('info', `KnishIOClient::claimShadowWallets() - Claiming all shadow wallets for token ${token}...`)
 
-    // Get all shadow wallets
-    const shadowWallets = await this.queryWallets({ token })
+      // Get all shadow wallets
+      const shadowWallets = await owner.queryWallets({ token })
     
-    if (!shadowWallets || !Array.isArray(shadowWallets)) {
-      throw new WalletShadowException()
-    }
-
-    // Verify they are all shadow wallets
-    shadowWallets.forEach(shadowWallet => {
-      if (!shadowWallet.isShadow()) {
-        throw new WalletShadowException('Found non-shadow wallet in list')
+      if (!shadowWallets || !Array.isArray(shadowWallets)) {
+        throw new WalletShadowException()
       }
-    })
 
-    // Claim each shadow wallet
-    const responses: Response[] = []
-    for (const shadowWallet of shadowWallets) {
-      const response = await this.claimShadowWallet({
-        token,
-        batchId: shadowWallet.batchId
+      // Verify they are all shadow wallets
+      shadowWallets.forEach(shadowWallet => {
+        if (!shadowWallet.isShadow()) {
+          throw new WalletShadowException('Found non-shadow wallet in list')
+        }
       })
-      responses.push(response)
-    }
 
-    return responses
+      // Claim each shadow wallet
+      const responses: Response[] = []
+      for (const shadowWallet of shadowWallets) {
+        const response = await owner.claimShadowWallet({
+          token,
+          batchId: shadowWallet.batchId
+        })
+        responses.push(response)
+      }
+
+      return responses
+    })
   }
 
   // =============================================================================
@@ -2460,33 +2944,35 @@ export default class KnishIOClient {
     meta?: Record<string, any> | null
     policy?: any | null
   }): Promise<Response> {
-    this.log('info', `KnishIOClient::createMeta() - Creating metadata for ${metaType}:${metaId}...`)
+    return this.withMoleculeLock(async owner => {
+      owner.log('info', `KnishIOClient::createMeta() - Creating metadata for ${metaType}:${metaId}...`)
 
-    // Create the molecule mutation — let createMolecule() handle sourceWallet via
-    // carry-forward (remainder wallet from prior mutation) or server fallback
-    const mutation = await this.createMoleculeMutation({
-      mutationClass: MutationCreateMeta,
-      molecule: await this.createMolecule({
-        secret: this.getSecret()
+      // Create the molecule mutation — let createMolecule() handle sourceWallet via
+      // carry-forward (remainder wallet from prior mutation) or server fallback
+      const mutation = await owner.createMoleculeMutation({
+        mutationClass: MutationCreateMeta,
+        molecule: await owner.createMolecule({
+          secret: owner.getSecret()
+        })
       })
+
+      // Initialize the create meta mutation
+      await mutation.fillMolecule({
+        metaType,
+        metaId,
+        meta: meta || {},
+        policy
+      })
+
+      // Execute the mutation
+      const response = await owner.executeQuery(mutation)
+
+      if (!response) {
+        throw new CodeException('Metadata creation failed')
+      }
+
+      return response
     })
-
-    // Initialize the create meta mutation
-    await mutation.fillMolecule({
-      metaType,
-      metaId,
-      meta: meta || {},
-      policy
-    })
-
-    // Execute the mutation
-    const response = await this.executeQuery(mutation)
-
-    if (!response) {
-      throw new CodeException('Metadata creation failed')
-    }
-
-    return response
   }
 
   /**
@@ -2503,33 +2989,35 @@ export default class KnishIOClient {
     rule: any
     policy?: any | null
   }): Promise<Response> {
-    this.log('info', `KnishIOClient::createRule() - Creating rule for ${metaType}:${metaId}...`)
+    return this.withMoleculeLock(async owner => {
+      owner.log('info', `KnishIOClient::createRule() - Creating rule for ${metaType}:${metaId}...`)
 
-    // Create the molecule mutation — let createMolecule() handle sourceWallet via
-    // carry-forward (remainder wallet from prior mutation) or server fallback
-    const mutation = await this.createMoleculeMutation({
-      mutationClass: MutationCreateRule,
-      molecule: await this.createMolecule({
-        secret: this.getSecret()
+      // Create the molecule mutation — let createMolecule() handle sourceWallet via
+      // carry-forward (remainder wallet from prior mutation) or server fallback
+      const mutation = await owner.createMoleculeMutation({
+        mutationClass: MutationCreateRule,
+        molecule: await owner.createMolecule({
+          secret: owner.getSecret()
+        })
       })
+
+      // Initialize the create rule mutation
+      await mutation.fillMolecule({
+        metaType: metaType as MetaType,
+        metaId: metaId as MetaId,
+        rule,
+        policy
+      })
+
+      // Execute the mutation
+      const response = await owner.executeQuery(mutation)
+
+      if (!response) {
+        throw new CodeException('Rule creation failed')
+      }
+
+      return response
     })
-
-    // Initialize the create rule mutation
-    await mutation.fillMolecule({
-      metaType: metaType as MetaType,
-      metaId: metaId as MetaId,
-      rule,
-      policy
-    })
-
-    // Execute the mutation
-    const response = await this.executeQuery(mutation)
-
-    if (!response) {
-      throw new CodeException('Rule creation failed')
-    }
-
-    return response
   }
 
   /**
@@ -2544,32 +3032,31 @@ export default class KnishIOClient {
     metaId: MetaId | string
     policy?: any | null
   }): Promise<Response> {
-    this.log('info', `KnishIOClient::createPolicy() - Creating policy for ${metaType}:${metaId}...`)
+    return this.withMoleculeLock(async owner => {
+      owner.log('info', `KnishIOClient::createPolicy() - Creating policy for ${metaType}:${metaId}...`)
 
-    const molecule = await this.createMolecule({})
-    molecule.addPolicyAtom({
-      metaType,
-      metaId,
-      meta: {},
-      policy: policy || {}
+      const molecule = await owner.createMolecule({})
+      molecule.addPolicyAtom({
+        metaType,
+        metaId,
+        meta: {},
+        policy: policy || {}
+      })
+      molecule.addContinuIdAtom()
+      molecule.signChecked({ bundle: owner.getBundle() })
+
+      const query = await owner.createMoleculeMutation({
+        mutationClass: MutationProposeMolecule,
+        molecule
+      })
+      const response = await owner.executeQuery(query)
+
+      if (!response) {
+        throw new CodeException('Policy creation failed')
+      }
+
+      return response
     })
-    molecule.addContinuIdAtom()
-    molecule.sign({
-      bundle: this.getBundle()
-    })
-    molecule.check()
-
-    const query = await this.createMoleculeMutation({
-      mutationClass: MutationProposeMolecule,
-      molecule
-    })
-    const response = await this.executeQuery(query)
-
-    if (!response) {
-      throw new CodeException('Policy creation failed')
-    }
-
-    return response
   }
 
   /**
@@ -2584,26 +3071,28 @@ export default class KnishIOClient {
     contact: string
     code: string
   }): Promise<Response> {
-    this.log('info', `KnishIOClient::createIdentifier() - Creating identifier of type ${type}...`)
+    return this.withMoleculeLock(async owner => {
+      owner.log('info', `KnishIOClient::createIdentifier() - Creating identifier of type ${type}...`)
 
-    // Create the molecule mutation
-    const mutation = await this.createMoleculeMutation({ mutationClass: MutationCreateIdentifier })
+      // Create the molecule mutation
+      const mutation = await owner.createMoleculeMutation({ mutationClass: MutationCreateIdentifier })
 
-    // Initialize the create identifier mutation
-    await mutation.fillMolecule({
-      type,
-      contact,
-      code
+      // Initialize the create identifier mutation
+      await mutation.fillMolecule({
+        type,
+        contact,
+        code
+      })
+
+      // Execute the mutation
+      const response = await owner.executeQuery(mutation)
+
+      if (!response) {
+        throw new CodeException('Identifier creation failed')
+      }
+
+      return response
     })
-
-    // Execute the mutation
-    const response = await this.executeQuery(mutation)
-
-    if (!response) {
-      throw new CodeException('Identifier creation failed')
-    }
-
-    return response
   }
 
   /**
@@ -2702,45 +3191,47 @@ export default class KnishIOClient {
     tradeRates: Record<string, number>
     sourceWallet?: Wallet | null
   }): Promise<Response> {
-    this.log('info', `KnishIOClient::depositBufferToken() - Depositing ${amount} of ${tokenSlug} to buffer...`)
+    return this.withMoleculeLock(async owner => {
+      owner.log('info', `KnishIOClient::depositBufferToken() - Depositing ${amount} of ${tokenSlug} to buffer...`)
 
-    // Get source wallet if not provided
-    if (!sourceWallet) {
-      sourceWallet = await this.querySourceWallet({
-        token: tokenSlug,
-        amount
+      // Get source wallet if not provided
+      if (!sourceWallet) {
+        sourceWallet = await owner.querySourceWallet({
+          token: tokenSlug,
+          amount
+        })
+      }
+
+      // Create remainder wallet from source (must be same token)
+      const remainderWallet = sourceWallet.createRemainder(owner.getSecret(), owner.getOtsVersion())
+
+      // Build the molecule with the token-specific source and remainder wallets
+      const molecule = await owner.createMolecule({
+        sourceWallet,
+        remainderWallet
       })
-    }
 
-    // Create remainder wallet from source (must be same token)
-    const remainderWallet = sourceWallet.createRemainder(this.getSecret(), this.getOtsVersion())
+      // Create the molecule mutation
+      const mutation = await owner.createMoleculeMutation({
+        mutationClass: MutationDepositBufferToken,
+        molecule
+      })
 
-    // Build the molecule with the token-specific source and remainder wallets
-    const molecule = await this.createMolecule({
-      sourceWallet,
-      remainderWallet
+      // Initialize the deposit buffer token mutation
+      await mutation.fillMolecule({
+        amount: typeof amount === 'string' ? Number(amount) : amount,
+        tradeRates
+      })
+
+      // Execute the mutation
+      const response = await owner.executeQuery(mutation)
+
+      if (!response) {
+        throw new CodeException('Buffer token deposit failed')
+      }
+
+      return response
     })
-
-    // Create the molecule mutation
-    const mutation = await this.createMoleculeMutation({
-      mutationClass: MutationDepositBufferToken,
-      molecule
-    })
-
-    // Initialize the deposit buffer token mutation
-    await mutation.fillMolecule({
-      amount: typeof amount === 'string' ? Number(amount) : amount,
-      tradeRates
-    })
-
-    // Execute the mutation
-    const response = await this.executeQuery(mutation)
-
-    if (!response) {
-      throw new CodeException('Buffer token deposit failed')
-    }
-
-    return response
   }
 
   /**
@@ -2760,40 +3251,42 @@ export default class KnishIOClient {
     amount: number | string
     sourceWallet?: Wallet | null
   }): Promise<Response> {
-    this.log('info', `KnishIOClient::withdrawBufferToken() - Withdrawing ${amount} of ${tokenSlug} from buffer...`)
+    return this.withMoleculeLock(async owner => {
+      owner.log('info', `KnishIOClient::withdrawBufferToken() - Withdrawing ${amount} of ${tokenSlug} from buffer...`)
 
-    const amountNum = Number(amount)
+      const amountNum = Number(amount)
 
-    if (!sourceWallet) {
-      sourceWallet = await this.querySourceWallet({
-        token: tokenSlug,
-        amount: amountNum,
-        type: 'buffer'
+      if (!sourceWallet) {
+        sourceWallet = await owner.querySourceWallet({
+          token: tokenSlug,
+          amount: amountNum,
+          type: 'buffer'
+        })
+      } else if (Decimal.cmp(Number(sourceWallet.balance), amountNum) < 0) {
+        throw new TransferBalanceException()
+      }
+
+      const molecule = await owner.createMolecule({
+        sourceWallet,
+        remainderWallet: sourceWallet.createRemainder(owner.getSecret(), owner.getOtsVersion())
       })
-    } else if (Decimal.cmp(Number(sourceWallet.balance), amountNum) < 0) {
-      throw new TransferBalanceException()
-    }
 
-    const molecule = await this.createMolecule({
-      sourceWallet,
-      remainderWallet: sourceWallet.createRemainder(this.getSecret(), this.getOtsVersion())
+      const mutation = await owner.createMoleculeMutation({
+        mutationClass: MutationWithdrawBufferToken,
+        molecule
+      })
+
+      await mutation.fillMolecule({ recipients: { [owner.getBundle()]: amountNum } })
+
+      // Execute the mutation
+      const response = await owner.executeQuery(mutation)
+
+      if (!response) {
+        throw new CodeException('Buffer token withdrawal failed')
+      }
+
+      return response
     })
-
-    const mutation = await this.createMoleculeMutation({
-      mutationClass: MutationWithdrawBufferToken,
-      molecule
-    })
-
-    await mutation.fillMolecule({ recipients: { [this.getBundle()]: amountNum } })
-
-    // Execute the mutation
-    const response = await this.executeQuery(mutation)
-
-    if (!response) {
-      throw new CodeException('Buffer token withdrawal failed')
-    }
-
-    return response
   }
 
   // =============================================================================
@@ -2818,24 +3311,20 @@ export default class KnishIOClient {
   } = {}): Promise<ResponseRequestAuthorizationGuest> {
     this.log('info', 'KnishIOClient::requestGuestAuthToken() - Requesting guest auth token...')
 
-    // Hold the auth guard so this login's own request does not start a nested token refresh.
-    // Restore the caller's value: requestAuthToken holds it until its own `finally`.
-    const authInProcess = this.$__authInProcess
-    this.$__authInProcess = true
-    try {
-      const slug = cellSlug || this.getCellSlug()
-      this.setCellSlug(slug)
+    const slug = cellSlug || this.getCellSlug()
+    this.setCellSlug(slug)
 
+    return this.withMoleculeLock(async owner => {
       // The wallet the session's encryption is bound to
       const wallet = new Wallet({
-        secret: generateSecret(await this.getFingerprint()),
+        secret: generateSecret(await owner.getFingerprint()),
         token: 'AUTH',
-        mlKemParameterSet: this.getMlKemParameterSet(),
-        otsVersion: this.getOtsVersion()
+        mlKemParameterSet: owner.getMlKemParameterSet(),
+        otsVersion: owner.getOtsVersion()
       })
 
-      const mutation = this.createQuery(MutationRequestAuthorizationGuest)
-      const response = await this.executeQuery(mutation, {
+      const mutation = owner.createQuery(MutationRequestAuthorizationGuest)
+      const response = await owner.executeQuery(mutation, {
         cellSlug: slug,
         pubkey: wallet.pubkey,
         encrypt
@@ -2856,17 +3345,15 @@ export default class KnishIOClient {
         // The mutation does not select `encrypt`; without it in the reply, the requested mode applies
         encrypt: String(response.encrypt() ?? encrypt) === 'true'
       }, wallet)
-      this.setAuthToken(authToken)
+      owner.setAuthToken(authToken)
 
       // Handle encryption if needed
       if (encrypt) {
-        this.switchEncryption(true)
+        owner.switchEncryption(true)
       }
 
       return response
-    } finally {
-      this.$__authInProcess = authInProcess
-    }
+    }, { refresh: false })
   }
 
   /**
@@ -2874,10 +3361,14 @@ export default class KnishIOClient {
    *
    * A returning user (the bundle has a USER ContinuID pointer) signs from the USER wallet
    * registered at that pointer, so validator 0.5.0+ marks the token proven and the identity keeps
-   * read/subscription access to permissioned and private cells. A first login — or a pointer this
-   * secret does not own — signs from a fresh AUTH wallet as before. A rejected pointer-signed
-   * login falls back to the AUTH login exactly once, so one call sends at most two
-   * authorization molecules (testnet allows 3 auths/min/IP).
+   * read/subscription access to permissioned and private cells. A first login (no pointer) signs from
+   * a fresh AUTH wallet. A rejected pointer-signed login falls back to the AUTH login exactly once,
+   * so one call sends at most two authorization molecules (testnet allows 3 auths/min/IP). A login
+   * whose outcome is unknown is never followed by another: resolve it first (`resolveOutcome`).
+   *
+   * @throws WalletCredentialException when the pointer's wallet is not derived from this secret at
+   *   either OTS version. Nothing is signed: a session from an AUTH wallet could not write anyway.
+   * @throws InvalidResponseException when the pointer cannot be read
    */
   async requestProfileAuthToken({
     secret,
@@ -2888,76 +3379,49 @@ export default class KnishIOClient {
   }): Promise<ResponseRequestAuthorization> {
     this.log('info', 'KnishIOClient::requestProfileAuthToken() - Requesting profile auth token...')
 
-    // Set the secret
-    this.setSecret(secret)
+    this.adoptSecret(secret)
 
-    // Hold the auth guard so this login's own requests do not start a nested token refresh (a
-    // second login that would sign at the same pointer). Restore the caller's value:
-    // requestAuthToken holds it until its own `finally`.
-    const authInProcess = this.$__authInProcess
-    this.$__authInProcess = true
-    try {
-      // Filtered to USER: unfiltered, a bundle without a pointer answers with its newest wallet of
-      // any token, which is not an identity wallet the validator would accept as the signer.
-      const pointer = (await this.queryContinuId({
-        bundle: this.getBundle(),
-        token: 'USER'
-      }))?.payload() as Wallet | null
+    return this.withMoleculeLock(async owner => {
+      const pointer = await owner.queryHead()
 
       let pointerWallet: Wallet | null = null
-      if (pointer && pointer.token === 'USER' && pointer.position) {
-        // The pointer wallet's OTS version is the one its ledger address was derived at
-        const pointerOtsVersion = pointer.address
-          ? Wallet.detectOtsVersion({
-            secret,
-            token: 'USER',
-            position: pointer.position,
-            address: pointer.address,
-            preferred: this.getOtsVersion()
-          })
-          : this.getOtsVersion()
-        if (pointerOtsVersion === null) {
-          this.log('warn', 'KnishIOClient::requestProfileAuthToken() - ContinuID wallet address does not derive from this secret; signing from a fresh AUTH wallet')
-        } else {
-          pointerWallet = new Wallet({
-            secret,
-            token: 'USER',
-            position: pointer.position,
-            mlKemParameterSet: this.getMlKemParameterSet(),
-            otsVersion: pointerOtsVersion
-          })
-        }
+      if (pointer) {
+        // At the OTS version its ledger address was derived at; throws when this secret derives neither
+        owner.bindOwnWalletOtsVersion(pointer)
+        pointerWallet = new Wallet({
+          secret,
+          token: 'USER',
+          position: pointer.position,
+          mlKemParameterSet: owner.getMlKemParameterSet(),
+          otsVersion: pointer.otsVersion
+        })
       }
 
+      let rejection: ResponseRequestAuthorization | null = null
       if (pointerWallet) {
-        const response = await this.proposeProfileAuthorization(pointerWallet, encrypt)
+        const response = await owner.proposeProfileAuthorization(pointerWallet, encrypt)
         if (response.success()) {
-          this.log('info', 'KnishIOClient::requestProfileAuthToken() - Auth token signed from the ContinuID pointer (proven)')
-          return this.acceptProfileAuthorization(response, pointerWallet, encrypt)
+          owner.log('info', 'KnishIOClient::requestProfileAuthToken() - Auth token signed from the ContinuID pointer (proven)')
+          return owner.acceptProfileAuthorization(response, pointerWallet, encrypt)
         }
-        this.log('warn', `KnishIOClient::requestProfileAuthToken() - Pointer-signed authorization rejected (${response.reason()}); falling back once to an AUTH-wallet login`)
+        owner.log('warn', `KnishIOClient::requestProfileAuthToken() - Pointer-signed authorization rejected (${response.reason()}); falling back once to an AUTH-wallet login`)
+        rejection = response
       }
 
       // Generate a signing wallet with AUTH token (matching JavaScript SDK)
       const wallet = new Wallet({
         secret,
         token: 'AUTH',
-        mlKemParameterSet: this.getMlKemParameterSet(),
-        otsVersion: this.getOtsVersion()
+        mlKemParameterSet: owner.getMlKemParameterSet(),
+        otsVersion: owner.getOtsVersion()
       })
-      const response = await this.proposeProfileAuthorization(wallet, encrypt)
+      const response = await owner.proposeProfileAuthorization(wallet, encrypt)
+      // The ContinuID wallet's login is the one that blocks later signatures
+      owner.assertAuthorized(response, rejection?.recovery)
 
-      if (!response.success()) {
-        throw new AuthorizationRejectedException(
-          `KnishIOClient::requestProfileAuthToken() - Authorization attempt rejected by ledger. Reason: ${response.reason()}`
-        )
-      }
-
-      this.log('info', `KnishIOClient::requestProfileAuthToken() - Auth token signed from a fresh AUTH wallet (${pointerWallet ? 'fallback after the pointer-signed login was rejected' : 'no usable ContinuID pointer'})`)
-      return this.acceptProfileAuthorization(response, wallet, encrypt)
-    } finally {
-      this.$__authInProcess = authInProcess
-    }
+      owner.log('info', `KnishIOClient::requestProfileAuthToken() - Auth token signed from a fresh AUTH wallet (${pointerWallet ? 'fallback after the pointer-signed login was rejected' : 'no ContinuID pointer'})`)
+      return owner.acceptProfileAuthorization(response, wallet, encrypt)
+    }, { refresh: false })
   }
 
   /**
@@ -2998,22 +3462,45 @@ export default class KnishIOClient {
     return response
   }
 
-  /**
-   * Binds the accepted authorization's token to the wallet that signed it.
-   */
-  private acceptProfileAuthorization(
-    response: ResponseRequestAuthorization,
-    wallet: Wallet,
-    encrypt: boolean
-  ): ResponseRequestAuthorization {
-    // Create & set an auth token from the response data
-    const authToken = AuthToken.create({
+  private assertAuthorized(response: ResponseRequestAuthorization, recovery = response.recovery): void {
+    if (!response.success()) {
+      const error = new AuthorizationRejectedException(
+        `KnishIOClient::requestProfileAuthToken() - Authorization attempt rejected by ledger. Reason: ${response.reason()}`
+      )
+      if (recovery) {
+        attachRecovery(error, recovery)
+      }
+      throw error
+    }
+  }
+
+  /** Signs in from the given wallet and returns the token without making it this client's session */
+  private async signInWith(wallet: Wallet, encrypt: boolean): Promise<AuthToken> {
+    const response = await this.proposeProfileAuthorization(wallet, encrypt)
+    this.assertAuthorized(response)
+    const authToken = this.authTokenOf(response, wallet)
+    this.assertValidatorKeyPinned(authToken.getPubkey())
+    this.lastMoleculeQuery = null
+    return authToken
+  }
+
+  /** Binds the accepted authorization's token to the wallet that signed it */
+  private authTokenOf(response: ResponseRequestAuthorization, wallet: Wallet): AuthToken {
+    return AuthToken.create({
       token: response.token(),
       expiresAt: response.expiresAt(),
       encrypt: String(response.encrypt()) === 'true',
       pubkey: response.pubKey()
     }, wallet)
-    this.setAuthToken(authToken)
+  }
+
+  /** Makes the accepted authorization this client's session */
+  private acceptProfileAuthorization(
+    response: ResponseRequestAuthorization,
+    wallet: Wallet,
+    encrypt: boolean
+  ): ResponseRequestAuthorization {
+    this.setAuthToken(this.authTokenOf(response, wallet))
     this.lastMoleculeQuery = null
 
     // Handle encryption if needed
@@ -3033,28 +3520,30 @@ export default class KnishIOClient {
    * Matches JavaScript SDK registerPeer implementation exactly
    */
   async registerPeer({ host }: { host: string }): Promise<Response> {
-    this.log('info', `KnishIOClient::registerPeer() - Registering peer at ${host}...`)
+    return this.withMoleculeLock(async owner => {
+      owner.log('info', `KnishIOClient::registerPeer() - Registering peer at ${host}...`)
 
-    // Create the molecule mutation — let createMolecule() handle sourceWallet via
-    // carry-forward (remainder wallet from prior mutation) or server fallback
-    const mutation = await this.createMoleculeMutation({
-      mutationClass: MutationPeering,
-      molecule: await this.createMolecule({
-        secret: this.getSecret()
+      // Create the molecule mutation — let createMolecule() handle sourceWallet via
+      // carry-forward (remainder wallet from prior mutation) or server fallback
+      const mutation = await owner.createMoleculeMutation({
+        mutationClass: MutationPeering,
+        molecule: await owner.createMolecule({
+          secret: owner.getSecret()
+        })
       })
+
+      // Fill the molecule with peering data
+      mutation.fillMolecule({ host })
+
+      // Execute the mutation
+      const response = await owner.executeQuery(mutation)
+
+      if (!response) {
+        throw new CodeException('Peer registration failed')
+      }
+
+      return response
     })
-
-    // Fill the molecule with peering data
-    mutation.fillMolecule({ host })
-
-    // Execute the mutation
-    const response = await this.executeQuery(mutation)
-
-    if (!response) {
-      throw new CodeException('Peer registration failed')
-    }
-
-    return response
   }
 
   /**
@@ -3072,33 +3561,35 @@ export default class KnishIOClient {
     action: string
     meta?: Record<string, any>
   }): Promise<Response> {
-    this.log('info', `KnishIOClient::appendRequest() - Submitting append request for ${metaType}:${metaId}...`)
+    return this.withMoleculeLock(async owner => {
+      owner.log('info', `KnishIOClient::appendRequest() - Submitting append request for ${metaType}:${metaId}...`)
 
-    // Create the molecule mutation — let createMolecule() handle sourceWallet via
-    // carry-forward (remainder wallet from prior mutation) or server fallback
-    const mutation = await this.createMoleculeMutation({
-      mutationClass: MutationAppendRequest,
-      molecule: await this.createMolecule({
-        secret: this.getSecret()
+      // Create the molecule mutation — let createMolecule() handle sourceWallet via
+      // carry-forward (remainder wallet from prior mutation) or server fallback
+      const mutation = await owner.createMoleculeMutation({
+        mutationClass: MutationAppendRequest,
+        molecule: await owner.createMolecule({
+          secret: owner.getSecret()
+        })
       })
+
+      // Fill the molecule with append request data
+      mutation.fillMolecule({
+        metaType,
+        metaId,
+        action,
+        meta
+      })
+
+      // Execute the mutation
+      const response = await owner.executeQuery(mutation)
+
+      if (!response) {
+        throw new CodeException('Append request failed')
+      }
+
+      return response
     })
-
-    // Fill the molecule with append request data
-    mutation.fillMolecule({
-      metaType,
-      metaId,
-      action,
-      meta
-    })
-
-    // Execute the mutation
-    const response = await this.executeQuery(mutation)
-
-    if (!response) {
-      throw new CodeException('Append request failed')
-    }
-
-    return response
   }
 
   // =============================================================================

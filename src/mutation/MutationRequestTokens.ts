@@ -81,8 +81,7 @@ export default class MutationRequestTokens extends MutationProposeMolecule {
       meta: meta || {},
       batchId
     });
-    (this.$__molecule as any).sign({});
-    (this.$__molecule as any).check()
+    this.$__molecule.signChecked()
   }
 
   /**

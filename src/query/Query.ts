@@ -151,10 +151,12 @@ export default class Query {
    */
   async execute({
     variables = null,
-    context = {}
+    context = {},
+    signal = null
   }: {
     variables?: Record<string, any> | null
     context?: Record<string, any>
+    signal?: AbortSignal | null
   } = {}): Promise<Response | null> {
     this.$__request = this.createQuery({ variables })
 
@@ -166,7 +168,8 @@ export default class Query {
     try {
       const queryParams = {
         ...this.$__request,
-        context: mergedContext
+        context: mergedContext,
+        ...(signal ? { signal } : {})
       }
       const response = await this.client.query(queryParams)
       this.$__response = await this.createResponseRaw(response)

@@ -70,8 +70,7 @@ export default class MutationCreateIdentifier extends MutationProposeMolecule {
       contact,
       code
     })
-    this.$__molecule.sign({})
-    this.$__molecule.check()
+    this.$__molecule.signChecked()
   }
 
   /**

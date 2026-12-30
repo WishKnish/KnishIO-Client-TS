@@ -209,6 +209,14 @@ export function generateBundleHashEnhanced(options: BundleHashOptions): BundleHa
 // =============================================================================
 
 /**
+ * The number a position stands for, as key derivation reads it: letter case and leading zeros make
+ * no difference, and text that is not hex is hashed first
+ */
+export function positionNumber(position: string): bigint {
+  return BigInt(`0x${/^[0-9A-Fa-f]+$/.test(position) ? position : shake256(position, 256)}`)
+}
+
+/**
  * Generate cryptographically secure position
  * Must be 64 hex characters (256 bits)
  */

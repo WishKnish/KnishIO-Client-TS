@@ -48,19 +48,22 @@ License: https://github.com/WishKnish/KnishIO-Client-TS/blob/master/LICENSE
 
 import {
   createClient,
+  createRequest,
   Client,
   subscriptionExchange,
   cacheExchange,
   fetchExchange
 } from '@urql/core'
 import { createClient as createWSClient } from 'graphql-ws'
-import { pipe, subscribe } from 'wonka'
+import { filter, onEnd, pipe, subscribe, take } from 'wonka'
 import { CodeException } from '@/exception'
+import { neverConnected, REFUSED_BEFORE_EXECUTION, type DispatchRecord } from '@/libraries/recovery'
 import type {
   GraphQLClient as IGraphQLClient,
   GraphQLRequest,
   GraphQLResponse
 } from '@/types'
+import type { SubscriptionHandle } from '@/subscribe/Subscribe'
 import type Wallet from '@/core/Wallet'
 
 const CIPHER_HASH_QUERY = 'query ( $Hash: String! ) { CipherHash ( Hash: $Hash ) { hash } }'
@@ -90,9 +93,17 @@ export default class GraphQLClient implements IGraphQLClient {
   private $__wallet: Wallet | null = null
   private serverUri: string
   private socketUri: string | null = null
+  /** Subscription sockets by the node they belong to */
+  private $__sockets: Map<string, string> = new Map()
   private cipherLink: boolean
   private allowPlaintextSubscriptions: boolean
-  private $__subscriptionManager: Map<string, { unsubscribe: () => void }> = new Map()
+  // One entry per stream; streams may share a name
+  private $__subscriptions: Set<{ operationName: string, handle: SubscriptionHandle }> = new Set()
+  // Tokens a node answered with HTTP 401: it no longer knows them, whatever their expiry says.
+  // Shared with forks.
+  private $__refusedTokens: Set<string> = new Set()
+  // A fork carries its own session through its parent's urql client, per operation
+  private $__forked: boolean = false
 
   constructor({
     serverUri,
@@ -107,6 +118,9 @@ export default class GraphQLClient implements IGraphQLClient {
   }) {
     this.serverUri = serverUri
     this.socketUri = socket?.socketUri || null
+    if (this.socketUri) {
+      this.$__sockets.set(serverUri, this.socketUri)
+    }
     this.cipherLink = !!encrypt
     this.allowPlaintextSubscriptions = !!allowPlaintextSubscriptions
     this.$__client = this.createUrqlClient({ serverUri, socket, encrypt })
@@ -126,8 +140,9 @@ export default class GraphQLClient implements IGraphQLClient {
     if (socket?.socketUri) {
       const wsClient = createWSClient({
         url: socket.socketUri,
+        // The token belongs to the current node: an earlier socket that reconnects gets none
         connectionParams: () => ({
-          authToken: this.$__authToken
+          authToken: this.socketUri === socket.socketUri ? this.$__authToken : ''
         })
       })
 
@@ -157,21 +172,121 @@ export default class GraphQLClient implements IGraphQLClient {
       // overwrites init.signal with its own AbortController, so a signal returned from
       // fetchOptions() is discarded and never fired. Combining it here is the only place it
       // survives.
-      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
-        const timeoutSignal = AbortSignal.timeout(60000)
-        // Keep urql's own signal so teardown still aborts; AbortSignal.any needs Node >= 18.17.
-        const signal = init?.signal && typeof AbortSignal.any === 'function'
-          ? AbortSignal.any([init.signal, timeoutSignal])
-          : (init?.signal ?? timeoutSignal)
-        const timedInit: RequestInit = { ...init, signal }
-        return this.cipherLink ? this.cipherFetch(input, timedInit) : fetch(input, timedInit)
-      }) as typeof fetch,
-      fetchOptions: () => ({
-        headers: {
-          'X-Auth-Token': this.$__authToken
-        }
-      })
+      fetch: this.fetchWith(),
+      fetchOptions: this.fetchOptions
     })
+  }
+
+  private fetchOptions = (): RequestInit => ({
+    headers: {
+      'X-Auth-Token': this.$__authToken
+    }
+  })
+
+  /**
+   * The `fetch` of one operation: applies the deadline, the caller's cancellation and the
+   * encrypted transport, and refuses a reply whose HTTP status is not a success.
+   */
+  private fetchWith(callerSignal?: AbortSignal | null, dispatch?: DispatchRecord): typeof fetch {
+    return async (input: RequestInfo | URL, init?: RequestInit) => {
+      // Keep urql's own signal so teardown still aborts; AbortSignal.any needs Node >= 18.17.
+      const signals = [callerSignal, init?.signal, AbortSignal.timeout(60000)].filter(signal => !!signal)
+      const signal = typeof AbortSignal.any === 'function' ? AbortSignal.any(signals) : signals[0]!
+      const request: RequestInit = { ...init, signal }
+      const reply = this.cipherLink
+        ? await this.cipherFetch(input, request, dispatch)
+        : await this.send(input, request, dispatch)
+      return await this.assertHttpSuccess(reply)
+    }
+  }
+
+  /**
+   * The only place a request leaves this client. Redirects are not followed: a token, a recovery
+   * secret or a molecule must not reach a node the caller did not choose.
+   */
+  private async send(input: RequestInfo | URL, init: RequestInit, dispatch: DispatchRecord = {}): Promise<Response> {
+    init.signal?.throwIfAborted()
+    dispatch.state = 'sent'
+    try {
+      const token = this.$__authToken
+      const response = await fetch(input, { ...init, redirect: 'manual' })
+      if (response.status === 401 && token) {
+        this.$__refusedTokens.add(token)
+      }
+      if (REFUSED_BEFORE_EXECUTION.has(response.status)) {
+        dispatch.state = 'refused'
+      }
+      return response
+    } catch (error) {
+      if (neverConnected(error)) {
+        dispatch.state = 'prepared'
+      }
+      throw error
+    }
+  }
+
+  /**
+   * A body that looks like a result does not make a failed HTTP reply one. GraphQL errors stay
+   * visible; anything else in the body is dropped.
+   */
+  private async assertHttpSuccess(response: Response): Promise<Response> {
+    if (response.ok) {
+      return response
+    }
+    let errors: unknown
+    try {
+      errors = JSON.parse(await response.text())?.errors
+    } catch {
+      // Not JSON: report the status alone
+    }
+    if (Array.isArray(errors) && errors.length > 0) {
+      return new Response(JSON.stringify({ errors }), { status: response.status, statusText: response.statusText, headers: response.headers })
+    }
+    throw new CodeException(`HTTP ${response.status} ${response.statusText}`.trimEnd())
+  }
+
+  /**
+   * A transport over the same urql client (and cache) with a session of its own, so a login,
+   * `setUri` or identity switch on this client does not change requests already under way.
+   *
+   * @param uri - node the fork talks to
+   * @param session - session of the fork; omitted = the current one, null = none (plaintext)
+   */
+  fork({ uri = this.serverUri, session }: {
+    uri?: string
+    session?: { token: string, pubkey: string, wallet?: Wallet | undefined, encrypt: boolean } | null
+  } = {}): GraphQLClient {
+    const fork: GraphQLClient = Object.create(this)
+    fork.$__forked = true
+    fork.serverUri = uri
+    fork.$__authToken = this.$__authToken
+    fork.$__pubkey = this.$__pubkey
+    fork.$__wallet = this.$__wallet
+    fork.cipherLink = this.cipherLink
+    fork.fetchOptions = () => ({ headers: { 'X-Auth-Token': fork.$__authToken } })
+    if (session !== undefined) {
+      fork.$__authToken = session?.token ?? ''
+      fork.$__pubkey = session?.pubkey ?? null
+      fork.$__wallet = session?.wallet ?? null
+      fork.cipherLink = !!session?.encrypt
+    }
+    return fork
+  }
+
+  /** The urql context of one operation; `context` itself when nothing has to be added */
+  private operationContext(
+    context: Record<string, unknown> | undefined,
+    signal?: AbortSignal | null,
+    dispatch?: DispatchRecord
+  ): Record<string, unknown> | undefined {
+    if (!this.$__forked && !signal && !dispatch) {
+      return context
+    }
+    return {
+      ...context,
+      fetch: this.fetchWith(signal, dispatch),
+      ...(this.$__forked ? { url: this.serverUri, fetchOptions: this.fetchOptions } : {})
+    }
   }
 
   /**
@@ -202,7 +317,7 @@ export default class GraphQLClient implements IGraphQLClient {
    * response (PQ-transport Phase E). Operates on the raw POST body (mirrors the JS/Kotlin transform).
    * Reads the CURRENT client wallet + validator pubkey from auth.
    */
-  private async cipherFetch(input: any, init: any): Promise<Response> {
+  private async cipherFetch(input: any, init: any, dispatch?: DispatchRecord): Promise<Response> {
     const wallet = this.$__wallet
     const serverPubkey = this.$__pubkey
     // Non-null only on the encrypted path, so the response decrypt needs no assertion.
@@ -226,7 +341,7 @@ export default class GraphQLClient implements IGraphQLClient {
       cipherWallet = wallet
     }
 
-    const response = await fetch(input, requestInit)
+    const response = await this.send(input, requestInit, dispatch)
     if (!cipherWallet) {
       return response
     }
@@ -303,27 +418,59 @@ export default class GraphQLClient implements IGraphQLClient {
     if (this.cipherLink && !this.allowPlaintextSubscriptions) {
       throw new CodeException('Subscriptions are not encrypted; refused while encryption is on (set allowPlaintextSubscriptions to allow)')
     }
+    if (!this.socketUri) {
+      throw new CodeException('No subscription socket is set for this node; set one with setSocketUri')
+    }
   }
 
   async query<TResult = unknown>(
     request: GraphQLRequest
   ): Promise<GraphQLResponse<TResult>> {
-    const { query, variables, context } = request
+    const { query, variables, context, signal } = request
     // Forward the urql context (e.g. requestPolicy: 'network-only'). Without
     // this 3rd arg urql ignores requestPolicy and defaults to cache-first,
     // serving stale results from a long-lived client's in-memory cache.
-    const result = await this.$__client.query(query, variables || {}, context).toPromise()
-    return this.formatResponse<TResult>(result)
+    // urql shares one request between identical reads in flight. A cancelled caller therefore only
+    // leaves the stream: urql closes the connection when the last one has left.
+    const source = this.$__client.query(query, variables || {}, this.operationContext(context))
+    if (!signal) {
+      return this.formatResponse<TResult>(await source.toPromise())
+    }
+    signal.throwIfAborted()
+    return await new Promise((resolve, reject) => {
+      let stop = (): void => {}
+      const abort = (): void => {
+        stop()
+        reject(signal.reason)
+      }
+      signal.addEventListener('abort', abort, { once: true })
+      const { unsubscribe } = pipe(
+        source,
+        filter(result => !result.stale && !result.hasNext),
+        take(1),
+        subscribe(result => {
+          signal.removeEventListener('abort', abort)
+          resolve(this.formatResponse<TResult>(result))
+        })
+      )
+      stop = unsubscribe
+    })
   }
 
   async mutation<TResult = unknown>(
     request: GraphQLRequest
   ): Promise<GraphQLResponse<TResult>> {
-    const { query, variables, context } = request
+    const { query, variables, extensions, signal, dispatch } = request
+    if (dispatch) {
+      dispatch.state = 'prepared'
+    }
+    const context = this.operationContext(request.context, signal, dispatch)
     // Support both query and mutation properties for backward compatibility
     const mutationString = (request as any).mutation || query
-    const result = await this.$__client.mutation(mutationString, variables || {}, context).toPromise()
-    return this.formatResponse<TResult>(result)
+    const source = extensions
+      ? this.$__client.executeMutation(createRequest(mutationString, variables || {}, extensions), context)
+      : this.$__client.mutation(mutationString, variables || {}, context)
+    return this.formatResponse<TResult>(await source.toPromise())
   }
 
   // Alias for mutation() to match JS SDK interface
@@ -371,23 +518,39 @@ export default class GraphQLClient implements IGraphQLClient {
       operationName?: string
     },
     callback: (result: any) => void
-  ): { unsubscribe: () => void } {
+  ): SubscriptionHandle {
     this.assertSubscriptionAllowed()
     const { query, variables, operationName = 'subscription' } = request
 
-    const { unsubscribe } = pipe(
+    let stopped = false
+    let stream: SubscriptionHandle | null = null
+    const handle: SubscriptionHandle = {
+      unsubscribe: () => {
+        stopped = true
+        this.$__subscriptions.delete(entry)
+        stream?.unsubscribe()
+        stream = null
+      }
+    }
+    const entry = { operationName, handle }
+    this.$__subscriptions.add(entry)
+
+    stream = pipe(
       this.$__client.subscription(query, variables || {}),
+      onEnd(() => {
+        stopped = true
+        this.$__subscriptions.delete(entry)
+      }),
       subscribe((result) => {
         callback(this.formatResponse(result))
       })
     )
-
-    // Store subscription for later cleanup
-    this.$__subscriptionManager.set(operationName, { unsubscribe })
-
-    return {
-      unsubscribe: () => this.unsubscribe(operationName)
+    if (stopped) {
+      // Stopped from within its own first callback
+      handle.unsubscribe()
     }
+
+    return handle
   }
 
   private formatResponse<T>(result: any): GraphQLResponse<T> {
@@ -398,18 +561,19 @@ export default class GraphQLClient implements IGraphQLClient {
     } as GraphQLResponse<T>
   }
 
+  /** Stops every stream started under this operation name (`subscription` when none was given) */
   unsubscribe(operationName: string): void {
-    const subscription = this.$__subscriptionManager.get(operationName)
-    if (subscription) {
-      subscription.unsubscribe()
-      this.$__subscriptionManager.delete(operationName)
+    for (const subscription of [...this.$__subscriptions]) {
+      if (subscription.operationName === operationName) {
+        subscription.handle.unsubscribe()
+      }
     }
   }
 
   unsubscribeAll(): void {
-    this.$__subscriptionManager.forEach((_subscription, operationName) => {
-      this.unsubscribe(operationName)
-    })
+    for (const { handle } of [...this.$__subscriptions]) {
+      handle.unsubscribe()
+    }
   }
 
   setEncryption(encrypt: boolean = false): void {
@@ -434,6 +598,16 @@ export default class GraphQLClient implements IGraphQLClient {
     return this.$__wallet
   }
 
+  /** Whether a node has refused this token as unknown */
+  hasRefused(token: string): boolean {
+    return this.$__refusedTokens.has(token)
+  }
+
+  /** Whether requests go through the encrypted (CipherHash) transport */
+  isEncrypted(): boolean {
+    return this.cipherLink
+  }
+
   getServerUri(): string {
     return this.serverUri
   }
@@ -446,7 +620,15 @@ export default class GraphQLClient implements IGraphQLClient {
     return this.serverUri
   }
 
+  /**
+   * Points this client at another node. The subscription socket belongs to a node: running
+   * subscriptions stop, and new ones need `setSocketUri` unless this node's socket is known.
+   */
   setUri(uri: string): void {
+    if (uri !== this.serverUri) {
+      this.unsubscribeAll()
+      this.socketUri = this.$__sockets.get(uri) ?? null
+    }
     this.serverUri = uri
     this.$__client = this.createUrqlClient({
       serverUri: uri,
@@ -456,13 +638,12 @@ export default class GraphQLClient implements IGraphQLClient {
   }
 
   /**
-   * F-8a (cross-SDK parity, 2026-06-03): re-point the GraphQL-subscription WebSocket
-   * without changing the HTTP endpoint. `setUri` only updates `serverUri`, leaving the
-   * subscription socket pinned to whatever was passed at construction; this lets a
-   * caller re-derive the socket when the endpoint changes.
+   * Sets the GraphQL-subscription WebSocket of the current node. When changing nodes, call it
+   * after `setUri`.
    */
   setSocketUri(socketUri: string): void {
     this.socketUri = socketUri
+    this.$__sockets.set(this.serverUri, socketUri)
     this.$__client = this.createUrqlClient({
       serverUri: this.serverUri,
       socket: { socketUri },

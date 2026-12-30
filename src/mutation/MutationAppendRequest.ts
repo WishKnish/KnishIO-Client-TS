@@ -35,8 +35,7 @@ export default class MutationAppendRequest extends MutationProposeMolecule {
       action,
       meta
     });
-    (this.$__molecule as any).sign({});
-    (this.$__molecule as any).check()
+    this.$__molecule.signChecked()
   }
 
   /**

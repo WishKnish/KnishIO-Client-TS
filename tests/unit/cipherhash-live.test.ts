@@ -50,7 +50,9 @@ describe.skipIf(!runCipherHash)('CipherHash live ML-KEM round-trip (PQ Phase E)'
     // The PQ transport must be transparent: not just a non-error response, but the SAME data.
     // A null decrypted payload would mean the transport silently dropped the data (cf. the
     // cycle-164 Kotlin @SerialName bug). toEqual is order-insensitive.
-    expect(encResp.data()).not.toBeNull()
+    // Both replies must name the session's one real wallet: two empty replies are equal too.
+    expect(encResp.data()?.address).toMatch(/^[0-9a-f]{64}$/)
+    expect(plainResp.data()?.address).toBe(encResp.data().address)
     expect(encResp.data()).toEqual(plainResp.data())
   }, 60000)
 
@@ -67,7 +69,7 @@ describe.skipIf(!runCipherHash)('CipherHash live ML-KEM round-trip (PQ Phase E)'
 
     // The encrypted transport still works for this session.
     const encResp = await client.queryBalance({ token: 'USER' })
-    expect(encResp.data()).not.toBeNull()
+    expect(encResp.data()?.address).toMatch(/^[0-9a-f]{64}$/)
 
     // Dropping to plaintext on the same session is the silent downgrade the validator refuses.
     client.switchEncryption(false)

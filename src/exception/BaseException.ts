@@ -52,6 +52,7 @@ License: https://github.com/WishKnish/KnishIO-Client-TS/blob/master/LICENSE
  */
 
 import type { KnishIOErrorType, ErrorContext } from '@/types'
+import type { RecoveryHandle } from '@/libraries/recovery'
 
 export interface BaseExceptionOptions {
   message?: string
@@ -71,6 +72,13 @@ export default class BaseException extends Error {
   public readonly code: string | null
   public readonly details: Record<string, unknown> | null
   public readonly timestamp: number
+
+  /**
+   * Set when a molecule was signed and then refused before execution (HTTP 400, 401, 403, 404, 413
+   * or 429) or not sent at all: pass it to `KnishIOClient.resubmit`. Not enumerable, so it stays
+   * out of logs.
+   */
+  declare public readonly recovery?: RecoveryHandle
 
   constructor(
     type: KnishIOErrorType,

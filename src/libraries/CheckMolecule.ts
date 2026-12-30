@@ -145,7 +145,15 @@ export default class CheckMolecule {
   verify(senderWallet?: Wallet | null): boolean {
     return this.molecularHash() &&
       this.ots() &&
-      this.batchId() &&
+      this.content(senderWallet)
+  }
+
+  /**
+   * Everything verify() checks except the hash and the signature, so that it can run before signing
+   * @param senderWallet - Optional wallet for balance validation
+   */
+  content(senderWallet?: Wallet | null): boolean {
+    return this.batchId() &&
       this.continuId() &&
       this.isotopeM() &&
       this.isotopeT() &&

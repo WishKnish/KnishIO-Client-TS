@@ -22,6 +22,19 @@ detail, the entry says so instead of guessing.
   raw ML-KEM public key, as the validator computes its `kem_fingerprint`). With a pin set,
   `setAuthToken` throws `CodeException` for a validator key that is absent, not strict base64 or of
   another fingerprint, before anything is stored. Unset, any key is accepted as before.
+- `UnknownOutcomeException`: thrown when a signed molecule was, or may have been, sent and the reply
+  does not say what the ledger did with it (lost connection, timeout, cancellation after sending,
+  HTTP 408 or 5xx, unreadable or mismatched reply, "already exists"). It carries `molecularHash` and a
+  storable `recovery` handle, which `resolveOutcome(handle)` uses to ask the validator for the
+  outcome and `resubmit(handle)` to send the identical molecule once more. Validators without these
+  lookups answer `unknown`. Without a live session, `resubmit` signs in for that one request from a
+  fresh AUTH wallet and does not keep the session.
+- `recovery` on the error of a signed molecule that the node refused before execution (HTTP 400, 401,
+  403, 404, 413 or 429) or that was never sent (no connection, a failure to encrypt, a failed local
+  check, a cancellation after signing). The error itself is of the same type as before. A rejection by
+  the ledger carries `recovery` too, on the response. Pass the handle to `resubmit`.
+- `runExclusive(work, { signal })`: runs custom molecule work as the identity's only write, and
+  cancels a single write.
 
 ### Changed
 
@@ -31,6 +44,56 @@ detail, the entry says so instead of guessing.
   unaffected.
 - `randomString` throws when `crypto.getRandomValues` is unavailable instead of falling back to
   `Math.random`. Its callers include `generateSecret()` without a seed.
+- While your program runs, the SDK signs only one molecule at each signing position, whether that
+  molecule was accepted, rejected, refused, not sent or its outcome is unknown. All clients in the
+  program share the record, it covers molecules you build and let a mutation sign, and it does not
+  matter whether a position is written in upper or lower case. The next write
+  goes ahead when the ledger names a new position; while it still names the old one, the write or
+  login throws `UnknownOutcomeException` with the earlier molecule's `recovery` handle and says what
+  happened to it (`attemptState`). When the molecule was refused or not sent, or was rejected for a
+  temporary reason, call `resubmit(recovery)`. A failure before signing blocks nothing, and neither
+  does a failed first login, because the next one uses another position. The client checks amounts,
+  required fields and rules before it signs, so invalid input uses up no position. Other processes,
+  worker threads and a restarted program do not share the record: store the handle. A molecule you
+  sign yourself is known only once you submit it.
+- A write whose reply is lost or carries GraphQL errors throws `UnknownOutcomeException` instead of
+  `InvalidResponseException`. A signed molecule is posted once.
+- No request follows an HTTP redirect any more; configure the final address of the node.
+- While the outcome of a login is unknown, an expired token is not renewed automatically: the call
+  that needed it throws that login's `UnknownOutcomeException`.
+- A subscription socket belongs to the node it was set for. `setUri` to another node stops the
+  running subscriptions; call `setSocketUri` afterwards to subscribe there. Subscribing without a
+  socket throws `CodeException`.
+- `subscribeCreateMolecule`, `subscribeWalletStatus`, `subscribeActiveWallet` and
+  `subscribeActiveSession` are declared to return the handle they always returned
+  (`SubscriptionHandle`, with `unsubscribe()`), not a string.
+- `cancelQuery` cancels only the call made with the query object it is given.
+- A molecule you built and signed with the USER wallet is refused if the access token has expired
+  since: refreshing the token would sign a login at the same position.
+
+### Fixed
+
+- Overlapping writes of one identity no longer sign from the same position: a write now holds its
+  turn from choosing the source wallet to reading the reply, token refresh included. Writes of
+  different identities on one client run side by side, each with its own session. Clients of the same
+  identity in one process take turns too.
+- When a node refuses the access token as unknown (HTTP 401), the next call signs in again instead of
+  failing until the token's own expiry time.
+- After sending a molecule you built yourself, the next write asks the ledger where to continue
+  instead of reusing a position that molecule may have consumed.
+- A decision for the molecule that was sent counts even when the reply also carries GraphQL errors.
+- A failed or malformed ContinuID read never counts as a new identity. Any HTTP status other than
+  success is an error, whatever the body says, and a login refuses an unusable ContinuID wallet
+  instead of signing with a fresh AUTH wallet.
+- Logging in with a secret that does not derive the identity's current ContinuID wallet throws
+  `WalletCredentialException` before anything is signed or sent. It used to return a session from a
+  fresh AUTH wallet, which could not write. A wallet derived at either OTS version is accepted, and
+  a rejected login from the ContinuID wallet still falls back once to an AUTH wallet.
+- Cancelling a query closes its connection, and a write cancelled while waiting for its turn is
+  neither signed nor sent.
+- Stopping one of several unnamed subscriptions stops that one only.
+- `setUri` to another node no longer sends that node the earlier node's token or encrypts to its
+  key. Log in at the new node; going back continues the session there.
 
 ## [1.9.0] — 2026-12-07
 

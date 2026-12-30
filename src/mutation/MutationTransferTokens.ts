@@ -70,8 +70,7 @@ export default class MutationTransferTokens extends MutationProposeMolecule {
       recipientWallet,
       amount
     });
-    (this.$__molecule as any).sign({});
-    (this.$__molecule as any).check((this.$__molecule as any).sourceWallet)
+    this.$__molecule.signChecked({ senderWallet: this.$__molecule.sourceWallet })
   }
 
   /**
@@ -88,8 +87,7 @@ export default class MutationTransferTokens extends MutationProposeMolecule {
       recipientWallets,
       amounts
     });
-    (this.$__molecule as any).sign({});
-    (this.$__molecule as any).check((this.$__molecule as any).sourceWallet)
+    this.$__molecule.signChecked({ senderWallet: this.$__molecule.sourceWallet })
   }
 
   /**

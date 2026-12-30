@@ -80,8 +80,7 @@ export default class MutationClaimShadowWallet extends MutationProposeMolecule {
     // (leading-paren statements REQUIRE the preceding semicolon — without it ASI parses
     //  `Wallet.create({...})(this.$__molecule)` and throws "Wallet.create(...) is not a function")
     (this.$__molecule as any).initShadowWalletClaim(wallet)
-    this.$__molecule.sign({})
-    this.$__molecule.check()
+    this.$__molecule.signChecked()
   }
 
   /**

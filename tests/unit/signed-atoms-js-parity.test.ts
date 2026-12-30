@@ -16,6 +16,13 @@ import MutationProposeMolecule from '../../src/mutation/MutationProposeMolecule'
 import { BatchIdException, StackableUnitAmountException } from '../../src/exception'
 import { generateBundleHash, generateSecret } from '../../src/libraries/crypto'
 
+// The frozen vectors sign different molecules at the same fixed positions, each as a program of its
+// own would. The one-molecule-per-position rule is tested in write-lifecycle.test.ts.
+vi.mock('../../src/libraries/identityLane', async original => ({
+  ...await original<typeof import('../../src/libraries/identityLane')>(),
+  assertPositionFree: () => {}
+}))
+
 const CREATED_AT = '1700000000000'
 const POS = (c: string): string => c.repeat(64)
 const SECRET = generateSecret('fleet-audit-2026-11')

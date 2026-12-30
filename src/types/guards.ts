@@ -234,6 +234,7 @@ export function isKnishIOErrorType(value: unknown): value is KnishIOErrorType {
     'TRANSFER_TO_SELF_ERROR',
     'TRANSFER_UNBALANCED_ERROR',
     'UNAUTHENTICATED_ERROR',
+    'UNKNOWN_OUTCOME_ERROR',
     'WALLET_CREDENTIAL_ERROR',
     'WALLET_SHADOW_ERROR',
     'WRONG_TOKEN_TYPE_ERROR'

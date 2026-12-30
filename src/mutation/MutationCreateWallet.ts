@@ -61,8 +61,7 @@ export default class MutationCreateWallet extends MutationProposeMolecule {
    */
   override fillMolecule(wallet: Wallet): void {
     (this.$__molecule as any).initWalletCreation(wallet);
-    (this.$__molecule as any).sign({});
-    (this.$__molecule as any).check()
+    this.$__molecule.signChecked()
   }
 
   /**
